@@ -1,0 +1,71 @@
+# The files of LineageOS that the system image leaves out and a camera (and a sound recorder) needs, as a tar for the
+# data disk: the image itself stays as it is. They are LineageOS's own, unchanged.
+name: Camera files
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/camera-files.yml"]
+permissions:
+  contents: read
+env:
+  UNKERNEL: Aditya1404Sal/unkernel
+  UNKERNEL_COMMIT: 43b79257258bb6a9d7a300b2de1ea0652dc0b142
+defaults:
+  run:
+    shell: bash
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UNKERNEL }}
+          ref: ${{ env.UNKERNEL_COMMIT }}
+          persist-credentials: false
+      - name: Get LineageOS's disk
+        run: |
+          JARS= ; . guest/distro/android/versions/17/version.sh
+          curl -fsSL -o /mnt/x.zip "$ANDROID_URL" 2>/dev/null || { sudo chown "$USER" /mnt; curl -fsSL -o /mnt/x.zip "$ANDROID_URL"; }
+          echo "$ANDROID_SHA256  /mnt/x.zip" | sha256sum -c
+          unzip -p /mnt/x.zip "$ANDROID_MEMBER" > /mnt/disk.qcow2; rm /mnt/x.zip
+          mkdir -p /mnt/lp; python3 -I guest/distro/android/tools/super.py /mnt/disk.qcow2 /mnt/lp system system_ext product vendor
+          rm /mnt/disk.qcow2
+          for p in system system_ext product vendor; do sudo mkdir -p /mnt/m/$p; sudo mount -o ro,loop /mnt/lp/$p.img /mnt/m/$p; done
+      - name: Pack what a camera needs
+        run: |
+          sudo chown "$USER" /mnt/m; mkdir -p /mnt/s; cd /mnt/m
+          ls system | tr '\n' ' '; echo
+          cat > /tmp/want <<'L'
+          product/app/Aperture
+          product/app/Recorder
+          system/system/app/CameraExtensionsProxy
+          system/system/bin/cameraserver
+          system/system/etc/init/cameraserver.rc
+          system/system/etc/vintf/manifest/manifest_android.frameworks.cameraservice.service.xml
+          vendor/bin/hw/android.hardware.camera.provider-V1-external-service
+          vendor/etc/init/android.hardware.camera.provider-V1-external-service.rc
+          vendor/etc/vintf/manifest/manifest_mainline_common_external-camera-provider-hal.xml
+          vendor/etc/external_camera_config.xml
+          vendor/lib64/android.hardware.camera.provider-V1-external-impl.so
+          vendor/lib64/camera.device-external-impl.so
+          vendor/lib64/android.hardware.camera.provider-V1-ndk.so
+          vendor/lib64/android.hardware.camera.device-V1-ndk.so
+          vendor/lib64/android.hardware.camera.common-V1-ndk.so
+          vendor/lib64/android.hardware.camera.metadata-V1-ndk.so
+          L
+          sed -i 's/^ *//' /tmp/want
+          while read -r f; do sudo test -e "$f" && echo "$f" || echo "MISSING $f"; done < /tmp/want | tee /tmp/have; grep -v MISSING /tmp/have > /tmp/list
+          # in the phone the system partition's own "system" is /system
+          sudo tar --owner=0 --group=0 --transform 's,^system/system/,system/,' -T /tmp/list -czf /mnt/s/camera.tar.gz
+          tar tvzf /mnt/s/camera.tar.gz; ls -l /mnt/s
+          echo "--- rc, manifest, config"
+          cat system/system/etc/init/cameraserver.rc vendor/etc/init/*external-service.rc vendor/etc/vintf/manifest/*external-camera* vendor/etc/external_camera_config.xml
+          grep -rn "video" vendor/etc/ueventd.rc system/system/etc/ueventd.rc || true
+          sudo grep -rlE "org.lineageos.(aperture|recorder)" product/etc system/system/etc system_ext/etc || true
+          for f in system/system/bin/cameraserver vendor/bin/hw/android.hardware.camera.provider-V1-external-service vendor/lib64/camera.device-external-impl.so vendor/lib64/android.hardware.camera.provider-V1-external-impl.so; do echo "== $f"; readelf -d "$f" | grep NEEDED | sed 's/.*\[//;s/\]//' | while read -r l; do find system/system/lib64/$l vendor/lib64/$l 2>/dev/null | grep -q . && echo "  $l" || echo "  $l ELSEWHERE"; done; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-files
+          path: /mnt/s/camera.tar.gz
+          retention-days: 14

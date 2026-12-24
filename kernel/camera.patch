@@ -1,0 +1,42 @@
+From: xiaozhah <7589403+xiaozhah@users.noreply.github.com>
+Subject: [PATCH] kwcam: MJPEG
+
+Android's camera HAL for USB cameras reads nothing else. A JPEG is a chunk
+like H.264's, and each one a key frame.
+---
+diff --git a/drivers/media/platform/kwcam.c b/drivers/media/platform/kwcam.c
+--- a/drivers/media/platform/kwcam.c
++++ b/drivers/media/platform/kwcam.c
+@@ -5,7 +5,9 @@
+  * One capture device, /dev/video0, registered only when the host has a
+  * camera (wasm_driver_camera_init() < 0 means none).
+  * Formats YUV420 (I420), NV12 and YUYV (single plane), and H.264 where the
+- * host encodes it (the init's KWCAM_INIT_H264 bit), 320x240, 640x480 and
++ * host encodes it (the init's KWCAM_INIT_H264 bit) and MJPEG where it makes
++ * that (KWCAM_INIT_MJPEG; what Android's external camera HAL reads), 320x240,
++ * 640x480 and
+  * 1280x720, at 5 to
+  * 30 frames a second (discrete sizes and intervals, so ENUM_FMT,
+  * ENUM_FRAMESIZES, ENUM_FRAMEINTERVALS, G/S_PARM), one input. Controls
+@@ -97,6 +99,7 @@
+ 
+ /* wasm_driver_camera_init() bits: compressed formats the host encodes. */
+ #define KWCAM_INIT_H264		(1 << 0)
++#define KWCAM_INIT_MJPEG	(1 << 1)	/* a JPEG a frame, every one a key frame */
+ 
+ /* The frame import's fourth argument for a compressed stream (host ABI, not uapi). */
+ struct kwcam_chunk {
+@@ -168,11 +171,12 @@
+ 	{ V4L2_PIX_FMT_NV12, 0 },
+ 	{ V4L2_PIX_FMT_YUYV, 0 },
+ 	{ V4L2_PIX_FMT_H264, KWCAM_INIT_H264 },
++	{ V4L2_PIX_FMT_MJPEG, KWCAM_INIT_MJPEG },
+ };
+ 
+ static bool kwcam_compressed(u32 fourcc)
+ {
+-	return fourcc == V4L2_PIX_FMT_H264;
++	return fourcc == V4L2_PIX_FMT_H264 || fourcc == V4L2_PIX_FMT_MJPEG;
+ }
+ 
+ /* Frame rates offered, fastest first (intervals of 1/fps s). */

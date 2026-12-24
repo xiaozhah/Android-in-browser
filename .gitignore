@@ -1,0 +1,6 @@
+# The wasmdroid checkout and what it downloads.
+/wasmdroid/
+*.part
+.DS_Store
+/work/
+xcuserdata/

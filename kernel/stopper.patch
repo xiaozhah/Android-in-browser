@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000004 Mon Sep 17 00:00:00 2001
+From: xiaozhah <7589403+xiaozhah@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:20:00 +0000
+Subject: [PATCH] sched: queue a CPU's stay_move_work once
+
+sched_stay_release() has one stop work per CPU, and counts on the stopper
+to run before another task there can ask again. After a restore it may
+not: user tasks run before the stopper's thread has resumed. The second
+task then queues the queued work again, which links it to itself, and the
+stopper runs it forever: the CPU is lost, and soon the machine.
+
+While the work is queued, leave out a move that only a better CPU asked
+for, and try one that the task's affinity needs again at its next exit.
+---
+ kernel/sched/core.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -2788,6 +2788,14 @@ int push_cpu_stop(void *arg)
+ static DEFINE_PER_CPU(struct migration_arg, stay_move_arg);
+ static DEFINE_PER_CPU(struct cpu_stop_work, stay_move_work);
+ 
++/* This CPU's stopper has not come to it yet: after a restore, tasks may run before it does. */
++static bool stay_move_queued(void)
++{
++	struct list_head *l = &this_cpu_ptr(&stay_move_work)->list;
++
++	return l->next && !list_empty(l);
++}
++
+ /*
+  * ARCH_TASKS_STAY_ON_CPU: current, held on this CPU by its stack (migration
+  * disabled since its first run), is about to call schedule() at a point
+@@ -2844,6 +2852,7 @@ bool sched_stay_release(int dest)
+ 			p->migration_pending = NULL;
+ 			complete = pending;
+ 		} else if (!pending && !push_task && dest >= 0 && dest != cpu &&
++			   !stay_move_queued() &&
+ 			   cpumask_test_cpu(dest, &p->cpus_mask) && cpu_active(dest)) {
+ 			/* A better CPU (sched_exec(), a wakeup): move there. */
+ 			arg = this_cpu_ptr(&stay_move_arg);
+@@ -2862,7 +2871,9 @@ bool sched_stay_release(int dest)
+ 		/* Recorded while it was held, with nobody waiting. */
+ 		int dest = cpumask_any_and_distribute(cpu_active_mask, &p->cpus_mask);
+ 
+-		if (dest < nr_cpu_ids) {
++		if (stay_move_queued()) {
++			arch_stay_move(p);
++		} else if (dest < nr_cpu_ids) {
+ 			arg = this_cpu_ptr(&stay_move_arg);
+ 			*arg = (struct migration_arg) { .task = p, .dest_cpu = dest };
+ 			work = this_cpu_ptr(&stay_move_work);
+-- 
+2.50.0
+

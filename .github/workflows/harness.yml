@@ -1,0 +1,64 @@
+# Builds the arm64 translator alone (kwemu with its test harness, no Linux) in two minutes, to time changes to it in
+# Safari's engine without a phone: kernel/kwemu/*.patch against the unkernel commit of kernel.yml.
+name: Translator
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/harness.yml", "kernel/kwemu/**"]
+permissions:
+  contents: read
+env:
+  UNKERNEL: Aditya1404Sal/unkernel
+  UNKERNEL_COMMIT: 43b79257258bb6a9d7a300b2de1ea0652dc0b142
+defaults:
+  run:
+    shell: bash
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UNKERNEL }}
+          ref: ${{ env.UNKERNEL_COMMIT }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Build, as it is and with our patches
+        run: |
+          kernel/build.sh binaryen
+          build() {
+            zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix "out/$1"
+            vendor/toolchain/binaryen/bin/wasm-opt "out/$1/bin/kwemu-harness-jit.wasm" -g --all-features --memory64-lowering --table64-lowering -O2 -o "up/$1.wasm"
+          }
+          mkdir -p up
+          build base
+          cp -r out/base/guest up/
+          shopt -s nullglob
+          for p in ours/kernel/kwemu/*.patch; do patch -p1 < "$p"; build "$(basename "$p" .patch)"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: translator
+          path: up
+          retention-days: 14
+      # The unpatched tree first: what fails there as well is not ours.
+      - name: Test the translator, as it is and with our patches
+        run: |
+          check() { zig build test -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline 2>&1 | grep -E "^error: '|passed|FAIL" | sort > "$1" || true; cat "$1"; }
+          shopt -s nullglob
+          patches=(ours/kernel/kwemu/*.patch)
+          [ ${#patches[@]} -gt 0 ] || exit 0
+          check patched
+          for p in "${patches[@]}"; do patch -R -p1 < "$p"; done
+          check base
+          diff <(grep -E "^error: '|FAIL" base) <(grep -E "^error: '|FAIL" patched)

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000002 Mon Sep 17 00:00:00 2001
+From: xiaozhah <7589403+xiaozhah@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 23:50:00 +0000
+Subject: [PATCH] mm: mlock() locks nothing
+
+Android's pinner service locks 75 MiB of a 1 GiB phone's memory.
+---
+ mm/mlock.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/mm/mlock.c b/mm/mlock.c
+index d88683c..38fc0cf 100644
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -666,9 +666,12 @@ static __must_check int do_mlock(unsigned long start, size_t len,
+ 
+ SYSCALL_DEFINE2(mlock, unsigned long, start, size_t, len)
+ {
+-	vma_flags_t flags = mk_vma_flags(VMA_LOCKED_BIT);
+-
+-	return do_mlock(start, len, &flags);
++	/*
++	 * Nothing is kept in memory for good: Android locks 75 MiB of its
++	 * launcher and web view, which a phone of 1 GiB reads again and again
++	 * for want of cache.
++	 */
++	return 0;
+ }
+ 
+ SYSCALL_DEFINE3(mlock2, unsigned long, start, size_t, len, int, flags)
+-- 
+2.50.0
+

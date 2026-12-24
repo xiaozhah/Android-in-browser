@@ -1,0 +1,949 @@
+diff --git a/js/core/block.ts b/js/core/block.ts
+index e31b0e4..25da4d3 100644
+--- a/js/core/block.ts
++++ b/js/core/block.ts
+@@ -327,6 +327,8 @@ export interface DiskBase {
+ 	/** Block indices with content, ascending (SparseBase; used by exportParts). */
+ 	keys?(): number[];
+ 	read(off: number, len: number): MaybePromise<Uint8Array>;
++	/** Fills `out` from `off` if that can be done now, without a wait; else false. */
++	readNow?(off: number, out: Uint8Array): boolean;
+ }
+ 
+ /** What OverlayStore.open() found. */
+@@ -358,6 +360,8 @@ export interface OverlayStore {
+ 	open(identity: string, opts?: { onMismatch?: "clear" | "refuse"; write?: boolean }): Promise<StoreIndex>;
+ 	/** The records of these blocks (absent ones are missing from the map). */
+ 	getBlocks(blocks: number[]): Promise<Map<number, Uint8Array>>;
++	/** Fills `out` with one stored block if that can be done now, without a wait; else false. */
++	readNow?(block: number, out: Uint8Array): boolean;
+ 	/** One atomic transaction: put these records, delete those, and record `meta.gen` (the disk's write generation) if given. */
+ 	save(puts: Array<[number, Uint8Array]>, dels: number[], meta?: { gen: number }): Promise<void>;
+ 	/** Delete everything. */
+@@ -574,7 +578,22 @@ export class CowDisk implements BlockDevice {
+ 
+ 	// --- reads ---------------------------------------------------------------
+ 
++	/** Whole blocks that are at hand go straight to their places; false if some are not (then nothing counts as read). */
++	#readNow(off: number, views: Uint8Array[]): boolean {
++		const { base, store } = this;
++		if (!base.readNow || off % BLOCK || views.some((v) => v.length % BLOCK)) return false;
++		let b = off / BLOCK;
++		for (const v of views) for (let o = 0; o < v.length; o += BLOCK, b++) {
++			const to = v.subarray(o, o + BLOCK), blk = this.mem.get(b) ?? this.ahead.get(b);
++			if (blk) blk.length ? to.set(blk) : to.fill(0);
++			else if (this.stored.has(b) ? !store?.readNow?.(b, to) : !base.readNow(b * BLOCK, to)) return false;
++		}
++		return true;
++	}
++
+ 	read(off: number, views: Uint8Array[]): MaybePromise<void> {
++		// No buffer of its own for every read: a page's memory fills with them faster than they are collected.
++		if (this.#readNow(off, views)) return;
+ 		const len = views.reduce((n, v) => n + v.length, 0);
+ 		const b0 = Math.floor(off / BLOCK), b1 = Math.floor((off + len - 1) / BLOCK);
+ 		const out = new Uint8Array(len);
+diff --git a/js/core/camera-pixels.ts b/js/core/camera-pixels.ts
+index e2582aa..c46f917 100644
+--- a/js/core/camera-pixels.ts
++++ b/js/core/camera-pixels.ts
+@@ -24,12 +24,12 @@
+ /** The raw formats: the host writes the frame. */
+ export type CameraPixelFormat = "I420" | "NV12" | "YUYV";
+ /** The compressed formats: the source encodes, the guest copies the stream (kwcam offers each only where the source makes it). */
+-export type CameraCodec = "H264";
++export type CameraCodec = "H264" | "MJPEG";
+ /** A stream's format. */
+ export type CameraStreamFormat = CameraPixelFormat | CameraCodec;
+ 
+ /** The compressed formats there are, in the kernel's bit order (wasm_driver_camera_init()'s KWCAM_INIT_* bits). */
+-export const CAMERA_CODECS: readonly CameraCodec[] = ["H264"];
++export const CAMERA_CODECS: readonly CameraCodec[] = ["H264", "MJPEG"];
+ 
+ /** V4L2 fourccs (little-endian, as the kernel passes them). */
+ export const CAMERA_FOURCC_YUYV = 0x56595559;
+@@ -37,14 +37,15 @@ export const CAMERA_FOURCC_NV12 = 0x3231564e;
+ /** V4L2_PIX_FMT_YUV420 ("YU12"): I420 */
+ export const CAMERA_FOURCC_I420 = 0x32315559;
+ export const CAMERA_FOURCC_H264 = 0x34363248;
++export const CAMERA_FOURCC_MJPEG = 0x47504a4d;
+ 
+ export function cameraFourcc(f: CameraStreamFormat): number {
+-	return f === "NV12" ? CAMERA_FOURCC_NV12 : f === "I420" ? CAMERA_FOURCC_I420 : f === "H264" ? CAMERA_FOURCC_H264 : CAMERA_FOURCC_YUYV;
++	return f === "NV12" ? CAMERA_FOURCC_NV12 : f === "I420" ? CAMERA_FOURCC_I420 : f === "H264" ? CAMERA_FOURCC_H264 : f === "MJPEG" ? CAMERA_FOURCC_MJPEG : CAMERA_FOURCC_YUYV;
+ }
+ 
+ export function cameraPixelFormat(fourcc: number): CameraStreamFormat | null {
+ 	return fourcc === CAMERA_FOURCC_YUYV ? "YUYV" : fourcc === CAMERA_FOURCC_NV12 ? "NV12" : fourcc === CAMERA_FOURCC_I420 ? "I420"
+-		: fourcc === CAMERA_FOURCC_H264 ? "H264" : null;
++		: fourcc === CAMERA_FOURCC_H264 ? "H264" : fourcc === CAMERA_FOURCC_MJPEG ? "MJPEG" : null;
+ }
+ 
+ /** A 4:2:0 format (its frame is width * height * 3 / 2 bytes: Y, then chroma at half the height). */
+@@ -54,7 +55,7 @@ export function camera420(f: CameraStreamFormat): f is "I420" | "NV12" {
+ 
+ /** A compressed format (its buffers hold chunks of the stream, not frames). */
+ export function cameraCompressed(f: CameraStreamFormat): f is CameraCodec {
+-	return f === "H264";
++	return f === "H264" || f === "MJPEG";
+ }
+ 
+ /** Bytes of one frame; for a compressed format the buffer's size, the largest chunk (kwcam's sizeimage: the frame's size as NV12). */
+diff --git a/js/core/cpu.ts b/js/core/cpu.ts
+index aae836c..d7bec29 100644
+--- a/js/core/cpu.ts
++++ b/js/core/cpu.ts
+@@ -101,7 +101,7 @@ export interface CpuInit {
+ 	 */
+ 	clock?: Float64Array;
+ 	/** Offer kwemu's JIT tier on this CPU (KernelConfig.jit). */
+-	jit: boolean;
++	jit: boolean | number;
+ 	/** The memory is a memory64 one (the JIT's modules import it as such). */
+ 	memory64: boolean;
+ 	/** Where this CPU's JIT host mirrors its counters (JIT_MIRROR_WORDS on a SharedArrayBuffer), for CPU 0's stats(). */
+diff --git a/js/core/display.ts b/js/core/display.ts
+index a406af9..c68a5de 100644
+--- a/js/core/display.ts
++++ b/js/core/display.ts
+@@ -73,6 +73,8 @@ export interface DisplaySize {
+ 	 * when the mode differs from it. Default: unknown.
+ 	 */
+ 	dpi?: number;
++	/** Pictures a second (60); virtio-gpu only. */
++	hz?: number;
+ }
+ 
+ /**
+diff --git a/js/core/gl-gpu.ts b/js/core/gl-gpu.ts
+index 51744bc..8a5cee0 100644
+--- a/js/core/gl-gpu.ts
++++ b/js/core/gl-gpu.ts
+@@ -66,6 +66,7 @@
+ // and the renderer fills them from the blob (restoreState(),
+ // GpuRenderer.restore()). gl.md, Snapshots with live GL state.
+ 
++import { leanDepth, type LeanStats } from "./gl-lean.ts";
+ import { GpuRestoreError } from "./snapshot.ts";
+ import { FORMATS, GPU_CMD, GPU_RESP, GPU_SAVE_WAIT_MS, VIRTIO_GPU_F_VIRGL, type GpuBackend, type GpuBackendContext } from "./virtio-gpu.ts";
+ import type { VirtqBuffer } from "./virtio.ts";
+@@ -306,6 +307,10 @@ export class VirglGpuBackend implements GpuBackend {
+ 	#asking = new Set<Promise<unknown>>();
+ 	/** The last SET_SCANOUT the renderer got, while a resource is on it. */
+ 	#scanout: Uint8Array | null = null;
++	/** Frames sent to be shown whose GPU work is not done (#frame), of the current epoch, and the fenced answers that wait for them. */
++	#frames = 0;
++	#epoch = 0;
++	#paced: Array<() => void> = [];
+ 
+ 	/**
+ 	 * `snapshots`: a GPU snapshot session (the renderer's too,
+@@ -346,6 +351,9 @@ export class VirglGpuBackend implements GpuBackend {
+ 		this.#asking.clear();
+ 		this.#scanout = null;
+ 		this.#tail = null;
++		this.#epoch++;
++		this.#frames = 0;
++		this.#pace();
+ 		this.#link.reset();
+ 	}
+ 
+@@ -420,7 +428,7 @@ export class VirglGpuBackend implements GpuBackend {
+ 				if (x.code) refused();
+ 				return resp(x.code || GPU_RESP.OK_NODATA);
+ 			};
+-			const r = this.#link.call(req);
++			const r = this.#link.call(fenced ? { ...req, cmd: unfenced(req.cmd) } : req);
+ 			if (!(r instanceof Promise)) {
+ 				const a = heard(r);
+ 				return fenced ? a : resp(GPU_RESP.OK_NODATA);
+@@ -428,7 +436,7 @@ export class VirglGpuBackend implements GpuBackend {
+ 			const p = r.then(heard);
+ 			const asking: Promise<unknown> = p.catch(() => {}).finally(() => this.#asking.delete(asking));
+ 			this.#asking.add(asking);
+-			return fenced ? p : resp(GPU_RESP.OK_NODATA);
++			return fenced ? this.#ahead() : resp(GPU_RESP.OK_NODATA);
+ 		};
+ 		return this.#tail ? this.#after(run) : run();
+ 	}
+@@ -800,12 +808,39 @@ export class VirglGpuBackend implements GpuBackend {
+ 
+ 	#sendNow(req: GpuRequest, fenced: boolean): Uint8Array | Promise<Uint8Array> {
+ 		if (this.#failed) return resp(GPU_RESP.ERR_UNSPEC);
+-		if (!fenced) {
+-			this.#link.post(req);
+-			return resp(GPU_RESP.OK_NODATA);
+-		}
+-		const r = this.#link.call(req);
+-		return r instanceof Promise ? r.then((x) => resp(x.code || GPU_RESP.OK_NODATA)) : resp(r.code || GPU_RESP.OK_NODATA);
++		if (new DataView(req.cmd.buffer, req.cmd.byteOffset).getUint32(0, true) === GPU_CMD.RESOURCE_FLUSH) this.#frame(req);
++		else this.#link.post(fenced ? { ...req, cmd: unfenced(req.cmd) } : req);
++		return fenced ? this.#ahead() : resp(GPU_RESP.OK_NODATA);
++	}
++
++	/** A frame to show, sent as a fenced command: the renderer answers once its GPU work is done. */
++	#frame(req: GpuRequest): void {
++		const cmd = req.cmd.slice(), dv = new DataView(cmd.buffer), epoch = this.#epoch;
++		dv.setUint32(4, dv.getUint32(4, true) | FLAG_FENCE, true);
++		const r = this.#link.call({ cmd });
++		if (!(r instanceof Promise)) return;
++		this.#frames++;
++		const done = () => {
++			if (epoch !== this.#epoch) return;
++			this.#frames--;
++			this.#pace();
++		};
++		r.then(done, done);
++	}
++
++	/**
++	 * The answer to a fenced command whose result the guest does not see. The renderer runs commands in order, and what a
++	 * command reads of the guest's memory was copied when it was sent, so the fence says nothing that the guest could
++	 * notice, except how far ahead of the GPU it is: at once with at most one frame on its way, else when that is so
++	 * again. Waiting for the page's thread instead cost a round trip per upload.
++	 */
++	#ahead(): Uint8Array | Promise<Uint8Array> {
++		if (this.#frames < 2) return resp(GPU_RESP.OK_NODATA);
++		return new Promise((done) => this.#paced.push(() => done(resp(GPU_RESP.OK_NODATA))));
++	}
++
++	#pace(): void {
++		if (this.#frames < 2) for (const f of this.#paced.splice(0)) f();
+ 	}
+ 
+ 	/** Where a transfer's packed rows come from (null: a format the renderer cannot pack, or no such resource). */
+@@ -836,19 +871,15 @@ export class VirglGpuBackend implements GpuBackend {
+ 		const out = cmd.slice();
+ 		const o = new DataView(out.buffer);
+ 		o.setBigUint64(HDR + 24, 0n, true);
++		if (toHost) o.setUint32(4, o.getUint32(4, true) & ~FLAG_FENCE, true);
+ 		o.setUint32(HDR + 40, res.target === TARGET_BUFFER ? 0 : p.row, true);
+ 		o.setUint32(HDR + 44, res.target === TARGET_BUFFER ? 0 : p.row * p.rows, true);
+ 		const mem = new Uint8Array(ctx.memory().buffer);
+ 		if (toHost) {
+ 			const data = this.#link.buffer?.(p.len) ?? new Uint8Array(p.len);
+ 			this.#rows(res, p, (src, at, n) => gather(res, mem, src, data, at, n));
+-			const req = { cmd: out, data };
+-			if (!fenced) {
+-				this.#link.post(req);
+-				return resp(GPU_RESP.OK_NODATA);
+-			}
+-			const r = this.#link.call(req);
+-			return r instanceof Promise ? r.then((x) => resp(x.code || GPU_RESP.OK_NODATA)) : resp(r.code || GPU_RESP.OK_NODATA);
++			this.#link.post({ cmd: out, data });
++			return fenced ? this.#ahead() : resp(GPU_RESP.OK_NODATA);
+ 		}
+ 		const done = (x: GpuReply) => {
+ 			if (!x.code && x.data) {
+@@ -937,7 +968,7 @@ export interface VirglGpuApi {
+ 	 */
+ 	setProfile?(id: number): number;
+ 	buildId?(): string;
+-	save?(): { code: number; data?: Uint8Array };
++	save?(sink?: (b: Uint8Array, at: number) => boolean): { code: number; data?: Uint8Array; length?: number };
+ 	restore?(blob: Uint8Array): number;
+ 	snapStats?(): { saved: number; cleared: number; contentBytes: number; journalBytes: number };
+ }
+@@ -1181,6 +1212,12 @@ export class GpuRenderer {
+ 	 * once the renderer is up (after start()); rejects if it cannot be.
+ 	 */
+ 	readonly init: Promise<GpuInit>;
++	/**
++	 * Takes save()'s blob in parts as they are read back (valid during the call only; false gives the save up), so that
++	 * it is never whole in memory. save() then gives no bytes, and `savedBytes` says how long the blob is.
++	 */
++	saveSink?: (b: Uint8Array, at: number) => boolean;
++	savedBytes = 0;
+ 	stats: GpuRendererStats = { commands: 0, fenced: 0, parks: 0, parkedMs: 0, presents: 0, reads: 0, images: 0, errors: 0, glErrors: 0, lastError: "", contextLost: false, losses: 0, renewals: 0 };
+ 	/** A new frame was presented, or the scanout changed. */
+ 	onFrame: (() => void) | undefined;
+@@ -1225,6 +1262,10 @@ export class GpuRenderer {
+ 	#polling = false;
+ 	#rounds = 0;
+ 	#wake: MessagePort | null = null;
++	/** A guest's own commands run: what asks the GPU process something is answered here (#quiet). */
++	#trust = false;
++	#depths: (() => LeanStats) | undefined;
++	#asked = 0;
+ 	/** GpuRendererOptions.snapshots. */
+ 	#snapshots: boolean;
+ 	/** restore() was asked: a second one is refused (a failed one leaves the module half restored). */
+@@ -1396,7 +1437,11 @@ export class GpuRenderer {
+ 			if (busy) {
+ 				if (late) throw new Error(`${busy} after ${waitMs} ms`);
+ 			} else {
+-				const { result: r, lines } = this.#printed(c, () => c.gpu.save!());
++				const { result: r, lines } = this.#printed(c, () => c.gpu.save!(this.saveSink));
++				if (!r.code && r.length !== undefined) {
++					this.savedBytes = r.length;
++					return new Uint8Array(0);
++				}
+ 				if (!r.code && r.data) {
+ 					this.#snapStats(c, { saveMs: performance.now() - t0 });
+ 					return r.data;
+@@ -1506,6 +1551,18 @@ export class GpuRenderer {
+ 		return true;
+ 	}
+ 
++	/** The scanout's latest frame, if it was not taken yet: the caller's from now on (for a "bitmaprenderer" canvas, no copy). */
++	takeFrame(): ImageBitmap | null {
++		const b = this.#bitmap;
++		this.#bitmap = null;
++		return b;
++	}
++
++	/** The guest's large depth buffers, and how many of them have storage now (gl-lean.ts). */
++	get depths(): LeanStats | undefined {
++		return this.#depths?.();
++	}
++
+ 	/** The scanout as RGBA, read back from the GPU (for screenshots, not every frame), or null. */
+ 	frame(out?: Uint8ClampedArray): DisplayFrame | null {
+ 		const s = this.#scanout, c = this.#core;
+@@ -1699,6 +1756,27 @@ export class GpuRenderer {
+ 		return canvas.transferToImageBitmap();
+ 	}
+ 
++	/**
++	 * getError() and checkFramebufferStatus() wait for the browser's GPU process: with vrend's ten and two a frame that
++	 * was more than half of the renderer's time in Safari. While a guest's command buffer or upload runs, a framebuffer
++	 * counts as complete (a draw to one that is not is dropped, with an error), and errors, which vrend only logs, are
++	 * asked for once in 64 times. What makes resources, saves or restores still hears the truth.
++	 */
++	#quiet(gl: WebGL2RenderingContext): void {
++		const error = gl.getError, status = gl.checkFramebufferStatus;
++		gl.getError = () => (this.#trust && ++this.#asked & 63 ? 0 : error.call(gl));
++		gl.checkFramebufferStatus = (target) => (this.#trust ? 0x8cd5 : status.call(gl, target));
++	}
++
++	#trusted(f: () => number): number {
++		this.#trust = true;
++		try {
++			return f();
++		} finally {
++			this.#trust = false;
++		}
++	}
++
+ 	#run(req: GpuRequest): GpuReply | Promise<GpuReply> {
+ 		const c = this.#core!;
+ 		const dv = new DataView(req.cmd.buffer, req.cmd.byteOffset, req.cmd.byteLength);
+@@ -1733,7 +1811,7 @@ export class GpuRenderer {
+ 			default:
+ 				// A submit that fails may have made objects before the command that failed.
+ 				if (type === GPU_CMD.SUBMIT_3D) this.#submitted.add(dv.getUint32(16, true));
+-				code = c.gpu.command(req.cmd, req.data);
++				code = type === GPU_CMD.SUBMIT_3D || type === GPU_CMD.TRANSFER_TO_HOST_3D ? this.#trusted(() => c.gpu.command(req.cmd, req.data)) : c.gpu.command(req.cmd, req.data);
+ 				if (type === GPU_CMD.SUBMIT_3D && c.gpu.glErrors) {
+ 					const n = c.gpu.glErrors();
+ 					this.stats.glErrors += (n - this.#glErrorsSeen) >>> 0;
+@@ -1769,7 +1847,7 @@ export class GpuRenderer {
+ 	#fence(type: number, reply: GpuReply): GpuReply | Promise<GpuReply> {
+ 		const c = this.#core!;
+ 		this.stats.fenced++;
+-		const seq = c.gpu.fence();
++		const seq = type === GPU_CMD.RESOURCE_FLUSH && this.#hold ? this.#hold : c.gpu.fence();
+ 		if (type === GPU_CMD.TRANSFER_FROM_HOST_3D) {
+ 			// The readback waited for the GPU work before it.
+ 			this.#floor = seq;
+@@ -1815,6 +1893,8 @@ export class GpuRenderer {
+ 	/** A core is the current one: listen for its context's loss (not after dispose()). */
+ 	#attach(c: GpuRendererCore): void {
+ 		this.#core = c;
++		this.#quiet(c.gl);
++		this.#depths = leanDepth(c.gl);
+ 		this.#glErrorsSeen = c.gpu.glErrors?.() ?? 0;
+ 		this.#listening?.abort();
+ 		this.#listening = null;
+@@ -2047,7 +2127,7 @@ export class GpuRenderer {
+ 			canvas.width = s.width;
+ 			canvas.height = s.height;
+ 		}
+-		if (c.gpu.present(s.resource, s.x, s.y, s.width, s.height) < 0) {
++		if (this.#trusted(() => c.gpu.present(s.resource, s.x, s.y, s.width, s.height)) < 0) {
+ 			this.#log(`[gl] virtio-gpu: cannot present resource ${s.resource}`);
+ 			return;
+ 		}
+diff --git a/js/core/gl-lean.ts b/js/core/gl-lean.ts
+new file mode 100644
+index 0000000..3e7632c
+--- /dev/null
++++ b/js/core/gl-lean.ts
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: MIT
++// What the renderer's WebGL2 context can do without (gl-gpu.ts), on a phone with little memory and a browser whose GPU
++// is in another process.
++//
++// Depth buffers: every window of the guest has a depth and stencil buffer of its size, 12 to 24 MB each on a screen of
++// 1206 x 2436, though its content matters only while a frame is drawn. A large one gets its storage when it is drawn
++// with, and loses it after IDLE_MS without use; a program that draws again finds zeros, as after a snapshot's restore.
++// The WebGLTexture that the caller has stays, with no storage; the framebuffers get another one in its place.
++
++const TEXTURE_2D = 0xde1, DEPTH24_STENCIL8 = 0x88f0, FRAMEBUFFER = 0x8d40, READ = 0x8ca8, DRAW = 0x8ca9;
++/** Smaller ones keep their storage: they cost little. */
++const LARGE = 1 << 19;
++const IDLE_MS = 1000;
++
++interface Depth {
++	width: number;
++	height: number;
++	/** The texture with the storage, while it has any. */
++	real: WebGLTexture | null;
++	used: number;
++	/** The framebuffers it is attached to, and where. */
++	at: Map<WebGLFramebuffer, number>;
++}
++
++export interface LeanStats { depths: number; stored: number; made: number }
++
++/** Changes the context's own methods; the caller goes on calling them. */
++export function leanDepth(gl: WebGL2RenderingContext): () => LeanStats {
++	const texStorage2D = gl.texStorage2D, bindFramebuffer = gl.bindFramebuffer, attach = gl.framebufferTexture2D, bindTexture = gl.bindTexture, deleteTexture = gl.deleteTexture;
++	const depths = new Map<WebGLTexture, Depth>(), of = new Map<WebGLFramebuffer, Depth>();
++	let draw: WebGLFramebuffer | null = null, read: WebGLFramebuffer | null = null, timer: ReturnType<typeof setTimeout> | undefined, made = 0;
++
++	const store = (d: Depth) => {
++		d.used = performance.now();
++		if (d.real) return;
++		const was = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
++		d.real = gl.createTexture();
++		bindTexture.call(gl, TEXTURE_2D, d.real);
++		texStorage2D.call(gl, TEXTURE_2D, 1, DEPTH24_STENCIL8, d.width, d.height);
++		bindTexture.call(gl, TEXTURE_2D, was);
++		made++;
++		timer ??= setTimeout(sweep, IDLE_MS);
++	};
++	const drop = (d: Depth) => {
++		if (!d.real || gl.isContextLost()) return;
++		for (const [f, point] of d.at) {
++			bindFramebuffer.call(gl, DRAW, f);
++			attach.call(gl, DRAW, point, TEXTURE_2D, null, 0);
++		}
++		bindFramebuffer.call(gl, DRAW, draw);
++		deleteTexture.call(gl, d.real);
++		d.real = null;
++	};
++	const sweep = () => {
++		timer = undefined;
++		const now = performance.now();
++		let left = false;
++		for (const d of depths.values()) if (d.real) {
++			// One in a framebuffer that is bound may be drawn with without a call seen here.
++			if (now - d.used >= IDLE_MS && !(draw && d.at.has(draw)) && !(read && d.at.has(read))) drop(d);
++			else left = true;
++		}
++		if (left) timer = setTimeout(sweep, IDLE_MS);
++	};
++	const forget = (f: WebGLFramebuffer) => {
++		of.get(f)?.at.delete(f);
++		of.delete(f);
++	};
++
++	gl.texStorage2D = (target, levels, format, width, height) => {
++		const t = target === TEXTURE_2D && levels === 1 && format === DEPTH24_STENCIL8 && width * height >= LARGE ? gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null : null;
++		if (t) depths.set(t, { width, height, real: null, used: 0, at: new Map() });
++		texStorage2D.call(gl, target, levels, format, t ? 1 : width, t ? 1 : height);
++	};
++	gl.bindFramebuffer = (target, f) => {
++		bindFramebuffer.call(gl, target, f);
++		if (target !== READ) draw = f;
++		if (target !== DRAW) read = f;
++		const d = f && of.get(f);
++		if (!d) return;
++		const had = d.real;
++		store(d);
++		if (!had) attach.call(gl, target, d.at.get(f)!, TEXTURE_2D, d.real, 0);
++	};
++	gl.framebufferTexture2D = (target, point, kind, t, level) => {
++		const f = target === READ ? read : draw, d = t ? depths.get(t) : undefined, depthPoint = point === 0x8d00 || point === 0x8d20 || point === 0x821a;
++		if (f && depthPoint) {
++			forget(f);
++			if (d) {
++				of.set(f, d);
++				d.at.set(f, point);
++				store(d);
++			}
++		}
++		attach.call(gl, target, point, kind, d ? d.real : t, level);
++	};
++	gl.deleteTexture = (t) => {
++		const d = t && depths.get(t);
++		if (d) {
++			drop(d);
++			for (const f of d.at.keys()) of.delete(f);
++			depths.delete(t);
++		}
++		deleteTexture.call(gl, t);
++	};
++	const deleteFramebuffer = gl.deleteFramebuffer;
++	gl.deleteFramebuffer = (f) => {
++		if (f) forget(f);
++		if (f && draw === f) draw = null;
++		if (f && read === f) read = null;
++		deleteFramebuffer.call(gl, f);
++	};
++	return () => ({ depths: depths.size, stored: [...depths.values()].filter((d) => d.real).length, made });
++}
+diff --git a/js/core/input.ts b/js/core/input.ts
+index cafe6a5..59c1243 100644
+--- a/js/core/input.ts
++++ b/js/core/input.ts
+@@ -33,6 +33,10 @@ export const REL_Y = 1;
+ export const REL_WHEEL = 8;
+ export const ABS_X = 0;
+ export const ABS_Y = 1;
++export const ABS_MT_SLOT = 0x2f;
++export const ABS_MT_POSITION_X = 0x35;
++export const ABS_MT_POSITION_Y = 0x36;
++export const ABS_MT_TRACKING_ID = 0x39;
+ /** The tablet's ABS_X/ABS_Y range is 0..ABS_MAX. */
+ export const ABS_MAX = 32767;
+ export const BTN_LEFT = 0x110;
+@@ -76,6 +80,7 @@ export interface Evdev {
+ 	moveTo(x: number, y: number): boolean;
+ 	tabletButton(code: number, down: boolean): boolean;
+ 	tabletWheel(clicks: number): boolean;
++	touch(slot: number, at: [number, number] | null): boolean;
+ 	releaseAll(): void;
+ }
+ 
+@@ -121,6 +126,9 @@ export class InputHost implements Evdev {
+ 	#keys = new Set<number>();
+ 	#buttons = new Set<number>();
+ 	#tabletButtons = new Set<number>();
++	/** The fingers on the touchscreen, by slot, and the last contact's number. */
++	#fingers = new Set<number>();
++	#contact = 0;
+ 	/** Last absolute position sent (device units), to skip repeats. */
+ 	#abs: [number, number] = [-1, -1];
+ 	#memory: () => WebAssembly.Memory;
+@@ -230,11 +238,29 @@ export class InputHost implements Evdev {
+ 		return clicks ? this.#send(INPUT_TABLET, [EV_REL, REL_WHEEL, clicks]) : true;
+ 	}
+ 
++	/** With kwinput.touch=1: finger `slot` (0 to 9) is at (x, y), as moveTo() has it, or lifted (null). */
++	touch(slot: number, at: [number, number] | null): boolean {
++		const down = this.#fingers.has(slot);
++		if (!at) {
++			if (!this.#fingers.delete(slot)) return false;
++			return this.#send(INPUT_TABLET, [EV_ABS, ABS_MT_SLOT, slot, EV_ABS, ABS_MT_TRACKING_ID, -1, ...(this.#fingers.size ? [] : [EV_KEY, BTN_LEFT, 0])]);
++		}
++		if (!this.tabletOpen || (down && this.#queue.length >= MAX_QUEUED * 4)) return this.#drop();
++		const [ax, ay] = at.map((v) => Math.min(ABS_MAX, Math.max(0, Math.floor(v * (ABS_MAX + 1)))));
++		const ev = [EV_ABS, ABS_MT_SLOT, slot];
++		if (!down) ev.push(EV_ABS, ABS_MT_TRACKING_ID, this.#contact = (this.#contact + 1) & 0xffff);
++		ev.push(EV_ABS, ABS_MT_POSITION_X, ax!, EV_ABS, ABS_MT_POSITION_Y, ay!);
++		if (!this.#fingers.size) ev.push(EV_KEY, BTN_LEFT, 1);
++		this.#fingers.add(slot);
++		return this.#send(INPUT_TABLET, ev);
++	}
++
+ 	/** Release every key and button the guest saw pressed (e.g. when the page loses focus). */
+ 	releaseAll(): void {
+ 		for (const c of [...this.#keys]) this.key(c, false);
+ 		for (const b of [...this.#buttons]) this.button(b, false);
+ 		for (const b of [...this.#tabletButtons]) this.tabletButton(b, false);
++		for (const f of [...this.#fingers]) this.touch(f, null);
+ 	}
+ 
+ 	/** The state a snapshot keeps. */
+diff --git a/js/core/instance.ts b/js/core/instance.ts
+index 7285895..d4021c6 100644
+--- a/js/core/instance.ts
++++ b/js/core/instance.ts
+@@ -162,7 +162,7 @@ export interface CreateKernelOptions {
+ 	 * run time (synchronously, a few KiB each). Default true; false runs the
+ 	 * interpreter only.
+ 	 */
+-	jit?: boolean;
++	jit?: boolean | number;
+ 	/**
+ 	 * Guest address-space layout randomisation (ASLR): true appends
+ 	 * `kw.aslr=1` to the command line, which the bundled initramfs reads
+diff --git a/js/core/jit.ts b/js/core/jit.ts
+index 4844200..2a62a0b 100644
+--- a/js/core/jit.ts
++++ b/js/core/jit.ts
+@@ -141,8 +141,11 @@ export function sumJitStats(first: JitStats, rest: JitStats[]): JitStats {
+ }
+ 
+ export interface JitHostOptions {
+-	/** Offer the JIT (default true); false: kw_host_jit_caps() returns 0. */
+-	enabled?: boolean;
++	/**
++	 * Offer the JIT (default true); false: kw_host_jit_caps() returns 0. A number n: blocks compile after 2^n instructions
++	 * (1 to 27) instead of the kernel's own threshold.
++	 */
++	enabled?: boolean | number;
+ 	/** The kernel's memory, read at call time (boot may switch memory types). */
+ 	memory: () => WebAssembly.Memory;
+ 	/** Whether that memory is a memory64 one, read at call time. */
+@@ -239,6 +242,32 @@ export function jitTail(): boolean {
+ 		return false;
+ 	}
+ }
++/** Whether this engine is JavaScriptCore, which compiles an atomic load as a read-modify-write. */
++export function jitPlainPoll(): boolean {
++	const ua = (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent ?? "";
++	return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua);
++}
++/**
++ * Turns the interrupt polls of a module of kwemu into plain loads, in place. kwemu reads *irqp atomically with a shared
++ * memory at every branch between blocks (jitcore.zig irqWord): `local.get 2`, i32.wrap_i64 with a 32-bit memory, then
++ * `i32.atomic.load 2 0`, which is as long as `i32.load 2 0` and a nop. In JavaScriptCore the atomic one costs about
++ * 2.8 ns more (M2 Pro). An engine may move a plain load out of a loop that stores nothing; such a loop still leaves
++ * when its budget ends (KW_SLICE, 200,000 instructions), so an interrupt waits a fraction of a millisecond at worst.
++ */
++export function plainPolls(code: Uint8Array): number {
++	let n = 0;
++	for (let i = code.indexOf(0xfe, 3); i >= 0; i = code.indexOf(0xfe, i + 1)) {
++		if (code[i + 1] !== 0x10 || code[i + 2] !== 2 || code[i + 3] !== 0) continue;
++		const at = code[i - 1] === 0xa7 ? i - 2 : i - 1;
++		if (code[at] !== 2 || code[at - 1] !== 0x20) continue;
++		code[i] = 0x28;
++		code[i + 1] = 2;
++		code[i + 2] = 0;
++		code[i + 3] = 1;
++		n++;
++	}
++	return n;
++}
+ /** An environment variable of the host process, where there is one (Node, Deno, Bun). */
+ function hostEnv(name: string): string | undefined {
+ 	return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+@@ -330,6 +359,8 @@ export class JitHost {
+ 	#fma: boolean | undefined;
+ 	/** The engine has cheap tail calls (asked once, like #simd). */
+ 	#tail: boolean | undefined;
++	/** Interrupt polls become plain loads (jitPlainPoll(), asked with the caps). */
++	#plainPoll = false;
+ 	/** The engine compiles wide multiply (asked once, like #simd). */
+ 	#wideMul: boolean | undefined;
+ 	#buf: number | undefined;
+@@ -416,13 +447,15 @@ export class JitHost {
+ 		// isolated has no SharedArrayBuffer global, yet the SMP kernel's
+ 		// memory, which then runs on one CPU, is still shared.
+ 		const shared = !(this.#opts.memory().buffer instanceof ArrayBuffer);
++		this.#plainPoll = jitPlainPoll();
+ 		this.#simd ??= jitSimd();
+ 		this.#fma ??= this.#simd && jitFma();
+ 		this.#tail ??= jitTail();
+ 		this.#wideMul ??= jitWideMul();
+ 		// Chaining between modules (kwemu.md) unless KW_JIT_CHAIN=0; module format v2 only with KW_JIT_V2=1.
++		const level = typeof this.#opts.enabled === "number" ? (this.#opts.enabled & 31) << 16 : 0;
+ 		const v2 = hostEnv("KW_JIT_V2") === "1", chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
+-		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
++		return level | CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
+ 			(this.#fma ? CAP_FMA : 0) | (this.#tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0) | (this.#wideMul ? CAP_WIDE_MUL : 0);
+ 	}
+ 
+@@ -448,7 +481,9 @@ export class JitHost {
+ 			// kernel's memory is enough, unless the memory is shared (the JS
+ 			// API takes no shared views; V8 accepts them, others need not).
+ 			const view = new Uint8Array(mem.buffer, p, n);
+-			const module = new WebAssembly.Module(mem.buffer instanceof ArrayBuffer ? view : view.slice());
++			const code = mem.buffer instanceof ArrayBuffer ? view : view.slice();
++			if (this.#plainPoll) plainPolls(code);
++			const module = new WebAssembly.Module(code);
+ 			const f = new WebAssembly.Instance(module, { env: { memory: mem, table: table as unknown as WebAssembly.Table } }).exports.f;
+ 			if (typeof f !== "function") throw new Error("the module exports no function f");
+ 			// cpu = 0: f returns at once, after V8 has compiled it (flags bit 0).
+diff --git a/js/core/kernel.ts b/js/core/kernel.ts
+index 3a5323c..5f230e3 100644
+--- a/js/core/kernel.ts
++++ b/js/core/kernel.ts
+@@ -45,7 +45,7 @@ import { ShmDevice } from "./shm.ts";
+ import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
+ import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
+ import { IRQ_USB, UsbDevice } from "./usb.ts";
+-import { GpuRestoreError, HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, freePageMap, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, snapshotHoldsGpu, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
++import { GpuRestoreError, HOLD_CLOCK_LAG_MS, release, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, freePageMap, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, snapshotHoldsGpu, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+ import { SMP_PATCH_SECTION } from "./kpatch.ts";
+ import { VirtioHost } from "./virtio.ts";
+ import { GPU_COMMANDS, GPU_SAVE_WAIT_MS, NO_SESSION_RENDERER, VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
+@@ -257,7 +257,7 @@ export interface KernelConfig {
+ 	 * jit.ts). Default true; false makes kwemu interpret everything. A
+ 	 * kernel built without the tier ignores it.
+ 	 */
+-	jit?: boolean;
++	jit?: boolean | number;
+ 	/**
+ 	 * Resume this snapshot (snapshot()) instead of booting: same kernel
+ 	 * build, memory size and type, and as many CPUs (`cpus`, which an SMP
+@@ -733,7 +733,7 @@ export class Kernel {
+ 				epochMs: performance.timeOrigin - this.wasi.monoOffset, clock: this.sharedClock(),
+ 				// A restored kernel starts its CPUs only to resume them (__kw_resume).
+ 				resume: !!this.opts.restore,
+-				jit: this.jit.stats.enabled, memory64: this.memory64, jitMirror,
++				jit: this.jit.stats.enabled && (this.opts.jit ?? true), memory64: this.memory64, jitMirror,
+ 				console: this.conRing!.buffer, consoleFull: this.conReader ? "post" : "wait",
+ 			});
+ 		} catch (e) {
+@@ -1051,7 +1051,12 @@ export class Kernel {
+ 		// Overwrites the data segments that instantiation applied; the
+ 		// kernel then enters at kw_resume, never at _start.
+ 		const end = this.exports._end;
+-		restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
++		if (s.adopt) {
++			if (this.memory !== s.adopt.memory || !(end instanceof WebAssembly.Global) || Number(end.value) > s.adopt.low.length) throw new Error("snapshot: the kernel cannot run on the snapshot's memory");
++			this.u8().set(s.adopt.low);
++			release(s.adopt.low);
++			s.adopt = undefined;
++		} else restoreSnapshotMemory(this.u8(), s.memory, end instanceof WebAssembly.Global ? Number(end.value) : undefined);
+ 		// Requests raised before the snapshot are gone; a console of another
+ 		// size makes hvc_wasm read the new one.
+ 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
+@@ -1511,7 +1516,7 @@ export class Kernel {
+ 		this.sharedMemory = moduleIsSharedMemory(module);
+ 		if (restore) {
+ 			// No fallback sizes: the kernel sized RAM from this memory at boot.
+-			this.memory = Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
++			this.memory = restore.adopt?.memory ?? Kernel.newMemory(restore.memory.byteLength / 65536, this.memory64, this.sharedMemory);
+ 			this.onStage("memory", { mib: memoryMiB, requestedMiB: memoryMiB, failures: [], memory64: this.memory64 });
+ 		} else {
+ 			this.memory = this.allocateMemory(memoryMiB, initrd?.length ?? 0);
+diff --git a/js/core/net-wisp.ts b/js/core/net-wisp.ts
+index 05dc42d..1dc4c23 100644
+--- a/js/core/net-wisp.ts
++++ b/js/core/net-wisp.ts
+@@ -273,8 +273,9 @@ export function wispBackend(url: string | readonly string[], opts: WispBackendOp
+ 				},
+ 				end() {},
+ 				destroy() { drop(id, st); },
+-				pause() {},
+-				resume() {},
++				// Not in Wisp v1: the far end of a port (the iPhone app) stops reading from the host.
++				pause() { if (opts.socket && st.open && !st.done) ws?.send(packet(0x05, id)); },
++				resume() { if (opts.socket && st.open && !st.done) ws?.send(packet(0x06, id)); },
+ 				get buffered() { return st.outBytes; },
+ 			};
+ 		},
+diff --git a/js/core/snapshot.ts b/js/core/snapshot.ts
+index b6b3f3e..6822f75 100644
+--- a/js/core/snapshot.ts
++++ b/js/core/snapshot.ts
+@@ -110,6 +110,12 @@ export interface KernelSnapshot {
+ 	 * its free pages as they are (`freePages`).
+ 	 */
+ 	memory: Uint8Array;
++	/**
++	 * `memory` is a shared WebAssembly.Memory of the kernel's size, which the kernel then runs on, so the machine is in
++	 * memory once, never twice. Instantiating writes the kernel's data segments over it: `low` keeps the snapshot's
++	 * first bytes (the kernel's image, up to its `_end`), to be put back.
++	 */
++	adopt?: { memory: WebAssembly.Memory; low: Uint8Array };
+ 	/** Bytes of free pages left out of `memory` (0 if the kernel reported none). */
+ 	freeBytes?: number;
+ 	/**
+@@ -727,6 +733,15 @@ export function headerSnapshot(h: ReturnType<typeof JSON.parse>, input: Uint8Arr
+ 		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}), ...(gpu?.length ? { gpu } : {}) };
+ }
+ 
++/**
++ * Give a large buffer back now: a browser that ends a page for its memory does not wait for the garbage collector.
++ * `b` is not to be used again; a shared buffer, or one `b` is only a part of, is left alone.
++ */
++export function release(b: Uint8Array | undefined): void {
++	const buffer = b?.buffer as (ArrayBuffer & { detached?: boolean; transfer?(n: number): ArrayBuffer }) | undefined;
++	if (buffer instanceof ArrayBuffer && buffer.transfer && b!.byteLength === buffer.byteLength && !buffer.detached) buffer.transfer(0);
++}
++
+ /**
+  * decodeSnapshot() of an encoded snapshot as it arrives (a download, a
+  * DecompressionStream): each chunk goes straight to its place in the
+@@ -735,7 +750,7 @@ export function headerSnapshot(h: ReturnType<typeof JSON.parse>, input: Uint8Arr
+  * as decodeSnapshot's: newSnapshotMemory). `onBytes` gets the bytes read so
+  * far.
+  */
+-export async function decodeSnapshotStream(stream: ReadableStream<Uint8Array>, { onBytes }: { onBytes?: (n: number) => void } = {}): Promise<KernelSnapshot> {
++export async function decodeSnapshotStream(stream: ReadableStream<Uint8Array>, { onBytes, adopt = false }: { onBytes?: (n: number) => void; adopt?: boolean } = {}): Promise<KernelSnapshot> {
+ 	const reader = stream.getReader();
+ 	let cur: Uint8Array = new Uint8Array(0), pos = 0, total = 0;
+ 	const fill = async (dst: Uint8Array) => {
+@@ -743,6 +758,7 @@ export async function decodeSnapshotStream(stream: ReadableStream<Uint8Array>, {
+ 			if (pos === cur.length) {
+ 				const r = await reader.read();
+ 				if (r.done) throw new Error("snapshot: the stream ended early");
++				if (adopt) release(cur);
+ 				cur = r.value;
+ 				pos = 0;
+ 				onBytes?.(total += cur.length);
+@@ -762,17 +778,27 @@ export async function decodeSnapshotStream(stream: ReadableStream<Uint8Array>, {
+ 		const h = checkHeader(JSON.parse(decoder.decode(await fill(new Uint8Array(headerLength(wv.getUint32(0, true)))))));
+ 		const input = await fill(new Uint8Array(h.inputBytes));
+ 		const gpu = await fill(new Uint8Array(gpuLength(h)));
+-		const memory = newSnapshotMemory(h.memoryBytes);
++		const own = adopt && !h.memory64 ? new WebAssembly.Memory({ initial: h.memoryBytes / CHUNK, maximum: h.memoryBytes / CHUNK, shared: true }) : null;
++		const memory = own ? new Uint8Array(own.buffer) : newSnapshotMemory(h.memoryBytes);
+ 		const used = new Uint8Array(Math.ceil(h.memoryBytes / CHUNK));
++		const whole = new Uint8Array(CHUNK), words = new Uint32Array(whole.buffer), STEP = 4096;
+ 		for (let i = 0; i < h.chunks; i++) {
+ 			await fill(word);
+ 			const c = wv.getUint32(0, true);
+ 			if (c >= used.length || (c + 1) * CHUNK > memory.byteLength) throw new Error(`snapshot: chunk ${c} is outside the memory`);
+-			await fill(memory.subarray(c * CHUNK, (c + 1) * CHUNK));
++			if (own) {
++				// Only the parts with something in them (16 KiB, a page on Apple's machines): the rest stays untouched.
++				await fill(whole);
++				for (let w = 0; w < words.length; w += STEP) {
++					let i = w;
++					while (i < w + STEP && !words[i]) i++;
++					if (i < w + STEP) memory.set(whole.subarray(w * 4, (w + STEP) * 4), c * CHUNK + w * 4);
++				}
++			} else await fill(memory.subarray(c * CHUNK, (c + 1) * CHUNK));
+ 			used[c] = 1;
+ 		}
+ 		usedChunks.set(memory, used);
+-		return { ...headerSnapshot(h, input, gpu), memory };
++		return { ...headerSnapshot(h, input, gpu), memory, ...(own ? { adopt: { memory: own, low: memory.slice(0, 32 << 20) } } : {}) };
+ 	} finally {
+ 		void reader.cancel().catch(() => {});
+ 	}
+diff --git a/js/core/virtio-gpu.ts b/js/core/virtio-gpu.ts
+index dc1c34d..487f2bf 100644
+--- a/js/core/virtio-gpu.ts
++++ b/js/core/virtio-gpu.ts
+@@ -772,16 +772,16 @@ function resp(type: number, size = HDR): Uint8Array {
+ 	return b;
+ }
+ 
+-/** CVT-RB vertical blanking lines of a mode `h` lines high at 60 Hz (makeEdid()). */
+-const cvtVblank = (h: number) => Math.max(15, Math.ceil((460e-6 * 60 * (h + 3)) / (1 - 460e-6 * 60)));
+-/** makeEdid()'s pixel clock in 10 kHz units: (w + 160) x (h + vblank) at 60 Hz. */
+-const edidClock = (w: number, h: number) => Math.round(((w + 160) * (h + cvtVblank(h)) * 60) / 10000);
++/** CVT-RB vertical blanking lines of a mode `h` lines high at `hz` (makeEdid()). */
++const cvtVblank = (h: number, hz: number) => Math.max(15, Math.ceil((460e-6 * hz * (h + 3)) / (1 - 460e-6 * hz)));
++/** makeEdid()'s pixel clock in 10 kHz units: (w + 160) x (h + vblank) x hz. */
++const edidClock = (w: number, h: number, hz: number) => Math.round(((w + 160) * (h + cvtVblank(h, hz)) * hz) / 10000);
+ 
+ /**
+  * The size the device offers for a wanted one (GET_DISPLAY_INFO and
+  * GET_EDID agree): whole pixels, 64 to 4095 a side (an EDID detailed timing
+  * has 12 bits per side and Linux ignores one under 64), and shrunk with
+- * its aspect kept until its 60 Hz pixel clock fits the EDID's 16 bits
++ * its aspect kept until its pixel clock at `hz` (60) fits the EDID's 16 bits
+  * (655.35 MHz: about 3840x2400). Odd sizes stay as they are: the mode
+  * comes from the EDID, not from drm_cvt_mode(), which would round the
+  * width down to a multiple of 8.
+@@ -795,15 +795,15 @@ export function fitGpuSize(s: DisplaySize): DisplaySize {
+ 	}
+ 	w = Math.max(64, w);
+ 	h = Math.max(64, h);
+-	while (edidClock(w, h) > 0xffff) {
++	while (edidClock(w, h, s.hz ?? 60) > 0xffff) {
+ 		w = Math.max(64, Math.floor(w * 0.99));
+ 		h = Math.max(64, Math.floor(h * 0.99));
+ 	}
+-	return { width: w, height: h, dpi: s.dpi };
++	return { width: w, height: h, dpi: s.dpi, hz: s.hz };
+ }
+ 
+ /**
+- * An EDID 1.4 base block for one mode at 60 Hz (CVT reduced blanking
++ * An EDID 1.4 base block for one mode at `hz` (60; CVT reduced blanking
+  * timings), with the physical size from `dpi` when known, named
+  * "unkernel". The size must fit (fitGpuSize()).
+  */
+@@ -831,8 +831,8 @@ export function makeEdid(s: DisplaySize): Uint8Array {
+ 	for (let i = 38; i < 54; i++) e[i] = 1; // no standard timings
+ 	// Detailed timing: CVT-RB blanking.
+ 	const hb = 160, hfp = 48, hs = 32, vfp = 3, vs = 6;
+-	const vb = cvtVblank(h);
+-	const clock = Math.min(0xffff, edidClock(w, h));
++	const vb = cvtVblank(h, s.hz ?? 60);
++	const clock = Math.min(0xffff, edidClock(w, h, s.hz ?? 60));
+ 	const d = 54;
+ 	e[d] = clock & 0xff;
+ 	e[d + 1] = clock >> 8;
+diff --git a/js/core/worker-devices.ts b/js/core/worker-devices.ts
+index 5d64c65..6704efd 100644
+--- a/js/core/worker-devices.ts
++++ b/js/core/worker-devices.ts
+@@ -144,6 +144,13 @@ export class RemoteEvdev implements Evdev {
+ 		return this.#held(this.#tabletButtons, this.tabletOpen, EVDEV_OP.tabletButton, code, down);
+ 	}
+ 
++	touch(slot: number, at: [number, number] | null): boolean {
++		if (at && !this.tabletOpen) return false;
++		const [x, y] = (at ?? [0, 0]).map((v) => Math.round(Math.min(1, Math.max(0, v)) * (2 ** 20 - 1)));
++		this.#queue(EVDEV_OP.touch, slot, at ? x! * 2 ** 20 + y! : -1);
++		return true;
++	}
++
+ 	move(dx: number, dy: number): boolean {
+ 		if (!this.mouseOpen) return false;
+ 		this.#queue(EVDEV_OP.move, dx, dy, true);
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index d21e227..9d24baf 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -46,7 +46,7 @@ import type { NetShape } from "./net-shape.ts";
+ import { createSoundRing } from "./sound-ring.ts";
+ import { createSoundInRing } from "./sound-in-ring.ts";
+ import { ConsoleOutput, errorText } from "./output.ts";
+-import { GpuRestoreError, SHARED_SNAPSHOT_BYTES, SnapshotCommitError, newSnapshotMemory, receivedSnapshot, restoreSnapshotMemory, sentSnapshot, snapshotHoldsGpu, snapshotTransfer, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
++import { GpuRestoreError, SHARED_SNAPSHOT_BYTES, SnapshotCommitError, newSnapshotMemory, receivedSnapshot, release, restoreSnapshotMemory, sentSnapshot, snapshotHoldsGpu, snapshotTransfer, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
+ import { NO_SESSION_RENDERER } from "./virtio-gpu.ts";
+ import { ownedBytes, type FromWorker, type ToWorker, type WorkerBootSpec, type WorkerEndpoint, type WorkerExit, type WorkerSource } from "./worker-protocol.ts";
+ 
+@@ -141,7 +141,7 @@ function displayNow(opt: DisplayOption | undefined, log: (msg: string) => void):
+ 	if (typeof opt !== "function") return opt ?? false;
+ 	try {
+ 		const s = opt();
+-		return { width: s.width, height: s.height, dpi: s.dpi };
++		return { width: s.width, height: s.height, dpi: s.dpi, hz: s.hz };
+ 	} catch (e) {
+ 		log(`[display] size callback failed: ${e}`);
+ 		return true;
+@@ -583,6 +583,7 @@ export class WorkerKernel implements KernelHandle {
+ 			};
+ 			if (!gpu) fail(new GpuRestoreError(NO_SESSION_RENDERER));
+ 			else gpu.restore(m.blob).then(() => {
++				release(m.blob);
+ 				if (!this.#result) this.#endpoint.post({ t: "gpu-restored", rid });
+ 			}, fail);
+ 			break;
+@@ -832,7 +833,7 @@ export class WorkerKernel implements KernelHandle {
+ 	 */
+ 	updateDisplaySize(size?: DisplaySize): void {
+ 		if (this.#result || !this.#displayOpt) return;
+-		if (size) this.#displayOpt = { width: size.width, height: size.height, dpi: size.dpi };
++		if (size) this.#displayOpt = { width: size.width, height: size.height, dpi: size.dpi, hz: size.hz };
+ 		this.#sendDisplaySize(true);
+ 	}
+ 
+diff --git a/js/core/worker-protocol.ts b/js/core/worker-protocol.ts
+index 32f1049..9add40b 100644
+--- a/js/core/worker-protocol.ts
++++ b/js/core/worker-protocol.ts
+@@ -46,7 +46,7 @@ export interface WorkerBootSpec {
+ 	memoryMiB: number;
+ 	memoryFallbackMiB?: number[];
+ 	memory64?: boolean;
+-	jit?: boolean;
++	jit?: boolean | number;
+ 	/** CreateKernelOptions.aslr: `kw.aslr=1` on the command line. */
+ 	aslr?: boolean;
+ 	/** CPUs for an SMP kernel (CreateKernelOptions.cpus); the worker starts their threads itself. */
+@@ -164,7 +164,7 @@ export function ownedBytes(b: Uint8Array): [Uint8Array, ArrayBuffer[]] {
+  * Evdev calls in an "evdev" message: flat triples (op, a, b), applied in
+  * order to the worker's InputHost. Booleans are 1 or 0.
+  */
+-export const EVDEV_OP = { key: 0, button: 1, move: 2, wheel: 3, moveTo: 4, tabletButton: 5, tabletWheel: 6, releaseAll: 7 } as const;
++export const EVDEV_OP = { key: 0, button: 1, move: 2, wheel: 3, moveTo: 4, tabletButton: 5, tabletWheel: 6, releaseAll: 7, touch: 8 } as const;
+ 
+ /** An ExitResult with `error` reduced to something structured clone accepts. */
+ export interface WorkerExit {
+diff --git a/js/core/worker-shared.ts b/js/core/worker-shared.ts
+index 802464b..6766286 100644
+--- a/js/core/worker-shared.ts
++++ b/js/core/worker-shared.ts
+@@ -406,6 +406,8 @@ export function applyEvdev(ev: InputHost, op: number, a: number, b: number): voi
+ 	case EVDEV_OP.wheel: ev.wheel(a); break;
+ 	case EVDEV_OP.moveTo: ev.moveTo(a, b); break;
+ 	case EVDEV_OP.tabletButton: ev.tabletButton(a, !!b); break;
++	// b: the position, x and y of 20 bits each, or -1 for a lifted finger.
++	case EVDEV_OP.touch: ev.touch(a, b < 0 ? null : [Math.floor(b / 2 ** 20) / (2 ** 20 - 1), (b % 2 ** 20) / (2 ** 20 - 1)]); break;
+ 	case EVDEV_OP.tabletWheel: ev.tabletWheel(a); break;
+ 	case EVDEV_OP.releaseAll: ev.releaseAll(); break;
+ 	}

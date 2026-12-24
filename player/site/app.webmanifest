@@ -1,0 +1,11 @@
+{
+  "name": "Android in browser",
+  "short_name": "Android",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#081513",
+  "theme_color": "#081513",
+  "icons": [{ "src": "/icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}

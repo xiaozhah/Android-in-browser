@@ -1,0 +1,53 @@
+# Builds the graphics module of wasmdroid (virglrenderer compiled to WebAssembly) from pinned sources, with our patch:
+# see kernel/README.md.
+name: Graphics
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/virgl.yml", "kernel/virgl/**"]
+permissions:
+  contents: read
+concurrency:
+  group: virgl-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  UNKERNEL: Aditya1404Sal/unkernel
+  UNKERNEL_COMMIT: 43b79257258bb6a9d7a300b2de1ea0652dc0b142
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UNKERNEL }}
+          ref: ${{ env.UNKERNEL_COMMIT }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Install the host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends meson ninja-build pkg-config python3-yaml patch xz-utils
+      # What a save holds has not changed, so a phone saved with the published module (this id) still opens.
+      - name: Build
+        run: |
+          for p in ours/kernel/virgl/*.patch; do patch -p1 < "$p"; done
+          KW_BUILD_ID=5eab0f68f0a995fd gl/wasm/build.sh
+          sha256sum vendor/build/gl-wasm/virgl.*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virgl
+          path: |
+            vendor/build/gl-wasm/virgl.mjs
+            vendor/build/gl-wasm/virgl.wasm
+          retention-days: 14

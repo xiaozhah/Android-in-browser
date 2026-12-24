@@ -1,0 +1,72 @@
+From d2d9c9956886653f9275d8d6bb1215343ffe35fd Mon Sep 17 00:00:00 2001
+From: xiaozhah <7589403+xiaozhah@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:15:13 +0000
+Subject: [PATCH] kwinput: ten fingers on the touchscreen
+
+Android then has pinches and other gestures of several fingers. The host
+sends the slots (multitouch protocol B) as they are.
+---
+ drivers/input/kwinput.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/kwinput.c b/drivers/input/kwinput.c
+index 5e4c8b9..3855a2e 100644
+--- a/drivers/input/kwinput.c
++++ b/drivers/input/kwinput.c
+@@ -17,10 +17,11 @@
+  *    evdev driver as an absolute pointer scaled to the screen.
+  * Separate devices, so that each classifies the usual way.
+  *
+- * kwinput.touch=1 makes the tablet a one-finger touchscreen for systems
++ * kwinput.touch=1 makes the tablet a touchscreen for systems
+  * that want one (Android): BTN_TOUCH and INPUT_PROP_DIRECT in place of the
+  * buttons, and the host's BTN_LEFT on it is reported as BTN_TOUCH. Off by
+  * default, as desktops (libinput, X) would take it as a touchscreen too.
++ * It has KWINPUT_FINGERS slots (multitouch protocol B), which the host fills.
+  *
+  * The host queues events and raises WASM_IRQ_INPUT in wasm_host_irqs; like
+  * the other host interrupts it is polled when user mode returns to the
+@@ -42,6 +43,7 @@
+ 
+ #include <linux/init.h>
+ #include <linux/input.h>
++#include <linux/input/mt.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+@@ -63,6 +65,7 @@ struct kwinput_event {
+ #define KWINPUT_NDEV		3
+ #define KWINPUT_ABS_MAX		32767
+ #define KWINPUT_BATCH		64
++#define KWINPUT_FINGERS		10
+ 
+ /* Host imports, module "unkernel". None of them suspends. */
+ /* < 0: no input devices (the host has no display). */
+@@ -81,7 +84,7 @@ static u32 kwinput_open_mask;
+ 
+ static bool kwinput_touch;
+ module_param_named(touch, kwinput_touch, bool, 0444);
+-MODULE_PARM_DESC(touch, "Make the tablet a one-finger touchscreen");
++MODULE_PARM_DESC(touch, "Make the tablet a touchscreen");
+ 
+ static irqreturn_t kwinput_irq(int irq, void *dev_id)
+ {
+@@ -208,7 +211,14 @@ static int __init kwinput_init(void)
+ 	input_set_capability(tablet, EV_REL, REL_WHEEL);
+ 	if (kwinput_touch) {
+ 		input_set_capability(tablet, EV_KEY, BTN_TOUCH);
+-		__set_bit(INPUT_PROP_DIRECT, tablet->propbit);
++		input_set_abs_params(tablet, ABS_MT_POSITION_X, 0,
++				     KWINPUT_ABS_MAX, 0, 0);
++		input_set_abs_params(tablet, ABS_MT_POSITION_Y, 0,
++				     KWINPUT_ABS_MAX, 0, 0);
++		err = input_mt_init_slots(tablet, KWINPUT_FINGERS,
++					  INPUT_MT_DIRECT);
++		if (err)
++			goto err_free;
+ 	} else {
+ 		input_set_capability(tablet, EV_KEY, BTN_LEFT);
+ 		input_set_capability(tablet, EV_KEY, BTN_RIGHT);
+-- 
+2.54.0 (Apple Git-157)
+

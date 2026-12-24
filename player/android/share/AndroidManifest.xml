@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- In Android's share sheet: gives what is shared to the page around Android (src/devices-files.ts). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.xiaozhah.page" android:versionCode="1" android:versionName="1">
+	<uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36" />
+	<application android:label="This device" android:icon="@android:drawable/ic_menu_upload" android:hasCode="true">
+		<activity android:name=".Share" android:exported="true" android:theme="@android:style/Theme.NoDisplay" android:excludeFromRecents="true">
+			<intent-filter>
+				<action android:name="android.intent.action.SEND" />
+				<action android:name="android.intent.action.SEND_MULTIPLE" />
+				<category android:name="android.intent.category.DEFAULT" />
+				<data android:mimeType="*/*" />
+			</intent-filter>
+		</activity>
+	</application>
+</manifest>

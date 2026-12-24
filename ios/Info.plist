@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppTransportSecurity</key>
+	<dict><key>NSAllowsLocalNetworking</key><true/></dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Android apps can then reach devices on your Wi-Fi network.</string>
+	<key>UILaunchScreen</key>
+	<dict><key>UIColorName</key><string>Back</string></dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>An app in Android wants to record sound.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>You chose to take a picture for Android.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>An app in Android wants to know where you are.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>An app in Android wants to know how the iPhone moves.</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+</dict>
+</plist>

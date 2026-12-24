@@ -1,0 +1,48 @@
+# Compiles the program that gives Android the page's sensors, location and clipboard (player/android/).
+name: Devices
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/devices.yml", "player/android/**", "player/test/android/**"]
+permissions:
+  contents: read
+jobs:
+  dex:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile
+        run: |
+          jar=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          d8=$(ls -d "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -1)
+          echo "$jar $d8"
+          mkdir -p classes dex
+          "$JAVA_HOME_21_X64/bin/javac" --release 17 -Xlint:-options -cp "$jar" -d classes player/android/*.java
+          "$d8" --release --min-api 35 --lib "$jar" --output dex $(find classes -name '*.class')
+          sha256sum dex/classes.dex
+          mkdir -p listen listen-dex
+          "$JAVA_HOME_21_X64/bin/javac" --release 17 -Xlint:-options -cp "$jar" -d listen player/test/android/*.java
+          "$d8" --release --min-api 35 --lib "$jar" --output listen-dex $(find listen -name '*.class')
+          mv listen-dex/classes.dex dex/listen.dex
+      # Signed with a key that is thrown away: the app is part of a phone that is made anew, never updated in one.
+      - name: Make the app for the share sheet
+        run: |
+          jar=$(ls -d "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/aapt2" link -I "$jar" --manifest player/android/share/AndroidManifest.xml -o share.apk
+          mkdir -p share share-dex
+          "$JAVA_HOME_21_X64/bin/javac" --release 17 -Xlint:-options -cp "$jar" -d share player/android/share/src/*.java
+          "$tools/d8" --release --min-api 35 --lib "$jar" --output share-dex $(find share -name '*.class')
+          (cd share-dex && zip -q ../share.apk classes.dex)
+          "$tools/zipalign" -f 4 share.apk aligned.apk
+          "$JAVA_HOME_21_X64/bin/keytool" -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=page
+          "$tools/apksigner" sign --ks k.jks --ks-pass pass:android --out dex/share.apk aligned.apk
+          ls -l dex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: devices-dex
+          path: dex
+          retention-days: 14

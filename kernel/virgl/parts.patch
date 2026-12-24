@@ -1,0 +1,266 @@
+--- a/gl/wasm/build.sh
++++ b/gl/wasm/build.sh
+@@ -201,6 +201,8 @@
+ 		(cd "$here" && find . -path ./test -prune -o -type f \( -name '*.[ch]' -o -name '*.js' -o -name '*.py' \
+ 			-o -name '*.txt' -o -name '*.ini' -o -name '*.sh' \) -print | LC_ALL=C sort | xargs sha256sum)
+ 	} | sha256sum | cut -c1-16)
++	echo "computed build id $build_id"
++	build_id="${KW_BUILD_ID:-$build_id}"
+ 	cflags+=(-DKW_VGPU_BUILD_ID="\"$build_id\"")
+ 	echo "build id $build_id"
+ 	# The GL entry points virglrenderer names that emscripten does not bind:
+--- a/gl/wasm/kw_snap.c
++++ b/gl/wasm/kw_snap.c
+@@ -42,6 +42,20 @@
+ #include "kw_snap.h"
+ #include "kw_virgl.h"
+ 
++// A blob's contents need not be in this module's memory, which never shrinks: a save hands them to the page as they are
++// read back (Module.kwSink(bytes, at): 0, or not 0 to give up), and a restore takes them from the page's bytes
++// (Module.kwSource) one by one.
++EM_JS(int, kw_sink, (const void *p, uint32_t at, uint32_t n), {
++	return Module.kwSink(HEAPU8.subarray(p, p + n), at);
++});
++EM_JS(int, kw_has_sink, (void), { return Module.kwSink ? 1 : 0; });
++EM_JS(int, kw_source, (void *to, uint32_t at, uint32_t n), {
++	const s = Module.kwSource;
++	if (at + n > s.length) return -1;
++	HEAPU8.set(s.subarray(at, at + n), to);
++	return 0;
++});
++
+ #ifndef KW_VGPU_BUILD_ID
+ #error "KW_VGPU_BUILD_ID: gl/wasm/build.sh defines it"
+ #endif
+@@ -1109,7 +1123,7 @@
+ 
+ // CONTENTS[0..*N) indexed by SLOTS (open addressing on the hash, MASK + 1
+ // slots holding an index + 1): the index of the bytes at DATA + OFF that are
+-// stored already, or a new one (*fresh)
++// stored already, or a new one (*fresh). Without DATA (it is not kept) the hash alone tells.
+ static uint32_t content_put(struct content *contents, uint32_t *n, uint32_t *slots, uint32_t mask,
+ 			    const uint8_t *data, uint64_t hash, uint32_t off, uint32_t size, bool *fresh)
+ {
+@@ -1118,7 +1132,7 @@
+ 	for (; slots[i]; i = (i + 1) & mask) {
+ 		const struct content *c = &contents[slots[i] - 1];
+ 
+-		if (c->hash == hash && c->size == size && !memcmp(data + c->off, data + off, size)) {
++		if (c->hash == hash && c->size == size && (!data || !memcmp(data + c->off, data + off, size))) {
+ 			*fresh = false;
+ 			return slots[i] - 1;
+ 		}
+@@ -1149,7 +1163,8 @@
+ 	uint32_t ver1 = 0, ver2 = 0, nres = 0, nkeys, ncontents = 0, nsaved = 0, ncleared = 0, mask;
+ 	uint32_t *res = NULL, *cord = NULL, *slots = NULL, *keys;
+ 	uint64_t *cdw = NULL, total, res_bytes = 0, data_max = 0, pieces = 0, journal = 0;
+-	uint64_t at, data_at, d;
++	uint64_t at, data_at, d, biggest = 0;
++	const bool sink = kw_has_sink();
+ 	struct content *contents = NULL;
+ 	const char *renderer, *why;
+ 	uint8_t *blob = NULL;
+@@ -1210,8 +1225,11 @@
+ 		res_bytes += 12 * res_pieces(a);
+ 		pieces += res_pieces(a);
+ 		piece_at(a, 0, 0, &p);
+-		for (uint64_t j = 0; j < res_pieces(a); j++, piece_next(a, &p))
++		for (uint64_t j = 0; j < res_pieces(a); j++, piece_next(a, &p)) {
+ 			data_max += pad4(p.size);
++			if (pad4(p.size) > biggest)
++				biggest = pad4(p.size);
++		}
+ 	}
+ 	if (kw_virgl_clients()) {
+ 		fprintf(stderr, "kw_virgl: save: %d vtest clients are open\n", kw_virgl_clients());
+@@ -1246,8 +1264,8 @@
+ 	if (!renderer)
+ 		renderer = "";
+ 	rlen = strlen(renderer);
+-	total = H_END + pad4(sizeof(caps1)) + pad4(sizeof(caps2.b)) + pad4(rlen) + res_bytes + data_max +
+-		CONTENT_BYTES * pieces;
++	total = H_END + pad4(sizeof(caps1)) + pad4(sizeof(caps2.b)) + pad4(rlen) + res_bytes +
++		(sink ? biggest : data_max) + CONTENT_BYTES * pieces;
+ 	for (uint32_t i = 0; i < nctx; i++) {
+ 		cord[i] = i;
+ 		if ((ret = replay(&ctxs[i], emit_count, &cdw[i])))
+@@ -1256,7 +1274,7 @@
+ 		journal += 4 * cdw[i];
+ 	}
+ 	qsort(cord, nctx, sizeof(*cord), ctx_order);
+-	if (total > INT32_MAX) {
++	if (total + (sink ? data_max : 0) > INT32_MAX) {
+ 		fprintf(stderr, "kw_virgl: save: a blob of %llu bytes is too large\n", (unsigned long long)total);
+ 		ret = -KW_VGPU_ENOMEM;
+ 		goto out;
+@@ -1345,7 +1363,8 @@
+ 		for (uint64_t j = 0; j < res_pieces(a); j++, piece_next(a, &p)) {
+ 			uint32_t idx;
+ 			bool fresh;
+-			int r = piece_transfer(a, &p, blob + d, true);
++			uint8_t *bytes = blob + (sink ? data_at : d);
++			int r = piece_transfer(a, &p, bytes, true);
+ 
+ 			if (r) {
+ 				fprintf(stderr, "kw_virgl: save: reading back resource %u (%s) level %u layer %u failed: error %d\n",
+@@ -1353,10 +1372,15 @@
+ 				ret = -KW_VGPU_EIO;
+ 				goto out;
+ 			}
+-			idx = content_put(contents, &ncontents, slots, mask, blob + data_at,
+-					  xxh64(blob + d, p.size), d - data_at, p.size, &fresh);
++			idx = content_put(contents, &ncontents, slots, mask, sink ? NULL : blob + data_at,
++					  xxh64(bytes, p.size), d - data_at, p.size, &fresh);
+ 			if (fresh) {
+-				memset(blob + d + p.size, 0, pad4(p.size) - p.size);
++				memset(bytes + p.size, 0, pad4(p.size) - p.size);
++				if (sink && kw_sink(bytes, d, pad4(p.size))) {
++					fprintf(stderr, "kw_virgl: save: the page did not take the contents\n");
++					ret = -KW_VGPU_EIO;
++					goto out;
++				}
+ 				d += pad4(p.size);
+ 			}
+ 			put32(blob + at, p.level);
+@@ -1375,19 +1399,28 @@
+ 	put32(blob + H_DATA + 4, d - data_at);
+ 	put32(blob + H_CONTENTS, d);
+ 	put32(blob + H_CONTENTS + 4, ncontents);
++	at = sink ? data_at : d;
+ 	for (uint32_t i = 0; i < ncontents; i++) {
+-		put32(blob + d, (uint32_t)contents[i].hash);
+-		put32(blob + d + 4, (uint32_t)(contents[i].hash >> 32));
+-		put32(blob + d + 8, contents[i].off);
+-		put32(blob + d + 12, contents[i].size);
+-		d += CONTENT_BYTES;
++		put32(blob + at, (uint32_t)contents[i].hash);
++		put32(blob + at + 4, (uint32_t)(contents[i].hash >> 32));
++		put32(blob + at + 8, contents[i].off);
++		put32(blob + at + 12, contents[i].size);
++		at += CONTENT_BYTES;
+ 	}
++	if (sink && (kw_sink(blob + data_at, d, CONTENT_BYTES * ncontents) || kw_sink(blob, 0, data_at))) {
++		fprintf(stderr, "kw_virgl: save: the page did not take the contents\n");
++		ret = -KW_VGPU_EIO;
++		goto out;
++	}
++	d += CONTENT_BYTES * (uint64_t)ncontents;
+ 	saved_len = d;
+-	saved = blob;
+-	blob = realloc(saved, d); // the bound less what was stored once
+-	if (blob)
++	if (!sink) {
+ 		saved = blob;
+-	blob = NULL;
++		blob = realloc(saved, d); // the bound less what was stored once
++		if (blob)
++			saved = blob;
++		blob = NULL;
++	}
+ 	snap_stats[0] = nsaved;
+ 	snap_stats[1] = ncleared;
+ 	for (uint32_t i = 0; i < ncontents; i++)
+@@ -1492,10 +1525,6 @@
+ 			BAD(what);
+ 		}
+ 	}
+-	// each content once, before anything is uploaded: damage to any kind
+-	for (uint32_t i = 0; i < nk; i++)
+-		if (xxh64(b + data + k[i].off, k[i].size) != k[i].hash)
+-			BAD("a content whose bytes do not match its hash");
+ 	at = get32(b + H_CONTEXTS);
+ 	for (uint32_t i = 0; i < nctxs; i++) {
+ 		if (!within(len, at, 12))
+@@ -1564,6 +1593,7 @@
+ 	return -KW_VGPU_EINVAL;
+ }
+ 
++// B: the blob, but for its data (H_DATA), which kw_source() gives
+ EMSCRIPTEN_KEEPALIVE int kw_vgpu_restore(const uint8_t *b, uint32_t len)
+ {
+ 	struct blob_ctx *bc = NULL;
+@@ -1571,7 +1601,7 @@
+ 	struct content *bk = NULL;
+ 	uint32_t nctxs, nr, nk, nsaved = 0, ncleared = 0, journal = 0;
+ 	uint64_t biggest = 0;
+-	const uint8_t *data;
++	uint32_t data;
+ 	uint8_t *scratch = NULL;
+ 	const char *why;
+ 	int ret;
+@@ -1595,7 +1625,7 @@
+ 	nctxs = get32(b + H_CONTEXTS + 4);
+ 	nr = get32(b + H_RESOURCES + 4);
+ 	nk = get32(b + H_CONTENTS + 4);
+-	data = b + get32(b + H_DATA);
++	data = get32(b + H_DATA);
+ 	// what the guest was given: this session's profile, capsets covered
+ 	if (get32(b + H_PROFILE) != profile || profile == KW_VGPU_PROFILE_NONE) {
+ 		fprintf(stderr, "kw_virgl: restore: the blob was saved with capset profile %u, this session has %u\n",
+@@ -1674,6 +1704,13 @@
+ 		ret = -KW_VGPU_ENOMEM;
+ 		goto out;
+ 	}
++	// each content once, before anything is uploaded: damage to any kind
++	for (uint32_t i = 0; i < nk; i++)
++		if (kw_source(scratch, data + bk[i].off, bk[i].size) || xxh64(scratch, bk[i].size) != bk[i].hash) {
++			fprintf(stderr, "kw_virgl: restore: a malformed KWGPU1 blob: a content whose bytes do not match its hash\n");
++			ret = -KW_VGPU_EINVAL;
++			goto out;
++		}
+ 	kw_vgpu_host_begin(NULL, NULL);
+ 	if (kw_vgpu_gl_lost()) {
+ 		fprintf(stderr, "kw_virgl: restore: the WebGL context is lost\n");
+@@ -1695,8 +1732,8 @@
+ 			const struct content *k = &bk[get32(x->pieces + 12 * (size_t)j + 8)];
+ 			int r;
+ 
+-			memcpy(scratch, data + k->off, k->size);
+-			if ((r = piece_transfer(&x->a, &p, scratch, false))) {
++			r = kw_source(scratch, data + k->off, k->size);
++			if (r || (r = piece_transfer(&x->a, &p, scratch, false))) {
+ 				fprintf(stderr, "kw_virgl: restore: uploading resource %u level %u layer %u failed: error %d\n",
+ 					x->a.handle, p.level, p.layer, r);
+ 				ret = -KW_VGPU_EIO;
+--- a/gl/wasm/post.js	2026-12-24 11:49:24
++++ b/gl/wasm/post.js	2026-12-24 11:49:42
+@@ -174,9 +174,14 @@
+       // data } (a copy; the module's is freed) or { code } (KW_VGPU_E*: -16
+       // busy or a query result to come (again from a later task), -95 a resource it cannot save exactly, -12, -5 a context in error
+       // or a readback failed, -19; the reason in the log).
+-      save() {
+-        const code = _kw_vgpu_save();
++      // With `sink` the blob goes there in parts instead, sink(bytes, at), valid during the call only: { code: 0, length }.
++      save(sink) {
++        let length = 0;
++        Module.kwSink = sink && ((b, at) => { length = Math.max(length, at + b.length); return sink(b, at) ? 0 : 1; });
++        let code;
++        try { code = _kw_vgpu_save(); } finally { Module.kwSink = undefined; }
+         if (code < 0) return { code };
++        if (sink) return { code, length };
+         const p = _kw_vgpu_save_ptr(), n = _kw_vgpu_save_len();
+         const data = HEAPU8.slice(p, p + n);
+         _kw_vgpu_save_free();
+@@ -190,10 +195,18 @@
+       restore(bytes) {
+         const p = _malloc(bytes.length || 1);
+         if (!p) return -12;
+-        HEAPU8.set(bytes, p);
+-        const r = _kw_vgpu_restore(p, bytes.length);
+-        _free(p);
+-        return r;
++        // Without its data (kw_snap.c's H_DATA, at 88), which stays untouched here and is taken from `bytes`: memory that was
++        // written to once is never given back.
++        const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), known = bytes.length >= 96;
++        const from = known ? Math.min(v.getUint32(88, true), bytes.length) : bytes.length;
++        const to = known ? Math.min(from + v.getUint32(92, true), bytes.length) : bytes.length;
++        HEAPU8.set(bytes.subarray(0, from), p);
++        HEAPU8.set(bytes.subarray(to), p + to);
++        Module.kwSource = bytes;
++        try { return _kw_vgpu_restore(p, bytes.length); } finally {
++          Module.kwSource = undefined;
++          _free(p);
++        }
+       },
+       // The last save's or restore's counts (zeros after a failed one).
+       snapStats() {

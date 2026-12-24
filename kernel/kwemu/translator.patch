@@ -1,0 +1,210 @@
+diff --git a/include/kw_emu.h b/include/kw_emu.h
+index 7db6791..985088c 100644
+--- a/include/kw_emu.h
++++ b/include/kw_emu.h
+@@ -139,7 +139,7 @@ struct kw_event {
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
+  */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE (26 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff --git a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
+index f3bd003..50c7f1d 100644
+--- a/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
++++ b/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch
+@@ -1691,7 +1691,7 @@ new file mode 100644
+ + * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+ + * the decoded-block cache and its op arena, JIT bookkeeping.
+ + */
+-+#define KW_CPU_SIZE (9 * 1024 * 1024)
+++#define KW_CPU_SIZE (16 * 1024 * 1024)
+ +
+ +/*
+ + * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff --git a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
+index ba5d853..2fd903b 100644
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -913,11 +913,11 @@ test "a64 tier: an interrupt stop inside a compiled region names the member that
+ }
+ 
+ test "a64 tier: arena resets keep running the right code" {
+-    var m = try Machine.initSize(t.allocator, 64 << 20);
++    var m = try Machine.initSize(t.allocator, 256 << 20);
+     defer m.deinit();
+-    // 12000 pages, each a block of 40 adds and a branch to the next page:
++    // 36000 pages, each a block of 40 adds and a branch to the next page:
+     // more ops than the arena holds.
+-    const n = 12000;
++    const n = 36000;
+     var words: [41]u32 = undefined;
+     for (0..40) |i| words[i] = A.addi(0, 0, 1);
+     words[40] = A.b(@intCast((4096 - 160) / 4));
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 38cefbd..a505d04 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -72,7 +72,7 @@ const Block = kwemu.Block;
+ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
+ 
+ /// Table slots (stub functions) owned by kwemu.
+-pub const npool = 1024;
++pub const npool = 3072;
+ /// Module emit buffer.
+ pub const buf_size = 32 * 1024;
+ /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
+@@ -246,7 +246,7 @@ pub const State = if (enabled) extern struct {
+     /// Per pool entry: block index + 1 of each region member (0: none).
+     /// A member that was re-decoded since is dead: its `st` no longer
+     /// names this entry, and the region's code never enters it again.
+-    members: [npool][max_members]u16,
++    members: [npool][max_members]u32,
+     /// Per pool entry: the low 16 bits of each member's `op` when it was
+     /// compiled (its code is that decode; see `noteHot`).
+     member_op: [npool][max_members]u16,
+@@ -358,25 +358,33 @@ pub fn costShift(st: *State, r: i32) void {
+     st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
+ }
+ 
++/// Instructions a block runs after kw_host_reset before it is compiled
++/// again. Not 1: a region takes in only neighbours that have run.
++const warm_threshold: u32 = 4096;
++
+ /// kw_host_reset: the host that compiled the slots is gone. Forget every
+-/// slot without kw_host_jit_free and ask the new host. The caller then
+-/// drops all blocks (resetCache), which finds no slot left to free.
++/// slot without kw_host_jit_free and ask the new host. The blocks stay,
++/// with their countdowns: one that was compiled compiles again after
++/// `warm_threshold` more instructions, so a machine that comes back from a
++/// snapshot does not have to find its hot code anew.
+ pub fn forgetHost(cpu: *Cpu) void {
+     const st = &cpu.priv.jit;
+     // Volatile stores: no memset import in the wasm object.
+     const owner: *volatile [npool]u32 = &st.owner;
+-    const members: *volatile [npool][max_members]u16 = &st.members;
++    const members: *volatile [npool][max_members]u32 = &st.members;
+     for (0..npool) |i| {
+         owner[i] = 0;
+         for (0..max_members) |j| members[i][j] = 0;
+     }
+     // No block may name a slot any more: re-decoding one would free it.
++    askHost(st);
++    const t = st.threshold;
+     const bs: [*]volatile Block = &cpu.priv.blocks;
+     for (0..cpu.priv.blocks.len) |i| {
+-        bs[i].jx.st = never;
++        const s = bs[i].jx.st;
++        bs[i].jx.st = if (t == never) never else if (s >= compiled) @min(warm_threshold, t) else if (s == never) t else @min(s, t);
+         bs[i].jx.hits = 0;
+     }
+-    askHost(st);
+ }
+ 
+ /// Called by kw_cpu_init after the block has been zeroed.
+@@ -469,6 +477,13 @@ pub inline fn memberOf(b: *const Block) usize {
+ /// table entry replaced; a cache reset).
+ const Why = enum(u8) { grow, exit_grow, clock, ring, other };
+ 
++/// The countdown of a block whose code was given up for want of room: it has
++/// shown that it is hot, and to count from the start again kept the blocks
++/// that draw a screen in the interpreter for good.
++fn hotAgain(st: *const State) u32 {
++    return st.threshold;
++}
++
+ /// Give pool entry `i` back to the host and detach it from its blocks.
+ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
+     const st = &cpu.priv.jit;
+@@ -476,7 +491,7 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
+     for (&st.members[i]) |*m| {
+         if (m.* == 0) continue;
+         const b = &cpu.priv.blocks[m.* - 1];
+-        if (slotOf(b) == i + 1) b.jx.st = st.threshold; // recompiled when hot again
++        if (slotOf(b) == i + 1) b.jx.st = hotAgain(st);
+         m.* = 0;
+     }
+     st.owner[i] = 0;
+@@ -492,18 +507,17 @@ pub inline fn drop(cpu: *Cpu, b: *Block) void {
+ }
+ 
+ /// The tenured ring drops b's ops (kwemu.zig, `tenMakeRoom`): its code goes
+-/// as in `drop`, and it is compiled again once it has counted to the
+-/// threshold again.
++/// as in `drop`, and it is compiled again soon (`hotAgain`).
+ pub fn evict(cpu: *Cpu, b: *Block) void {
+     if (b.jx.st >= compiled) {
+         dropMember(cpu, b, .ring);
+-        b.jx.st = cpu.priv.jit.threshold;
++        b.jx.st = hotAgain(&cpu.priv.jit);
+     }
+ }
+ 
+ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
+     const i = b.jx.st & slot_mask;
+-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
++    const me: u32 = blockIndex(cpu, b) + 1;
+     b.jx.st = never;
+     for (cpu.priv.jit.members[i]) |m| {
+         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 6a76884..3a6cedb 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -23,7 +23,7 @@ const core = @import("../cpu/core.zig");
+ const c = @import("kw_h"); // include/kw_emu.h via translate-c
+ 
+ pub const abi_version: u32 = 4;
+-pub const cpu_size: usize = 9 << 20;
++pub const cpu_size: usize = 26 << 20;
+ 
+ pub const Event = extern struct {
+     kind: u32 = 0,
+@@ -133,7 +133,7 @@ const ppn_mask: u64 = (1 << 44) - 1;
+ 
+ /// Block table: 2-way set associative (a pair of hot blocks whose pcs
+ /// collide must not evict each other forever).
+-const nsets = 16384;
++const nsets = 32768;
+ const nblocks = 2 * nsets;
+ /// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
+ /// filled it every ~2M instructions (about 270 resets per `npx --version`,
+@@ -143,7 +143,7 @@ const nblocks = 2 * nsets;
+ /// compiled (`tenure`). A full nursery is reset without touching compiled
+ /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
+ /// make room (their code is dropped).
+-const nops = 448 * 1024 - dtlb_extra_ops;
++const nops = 1280 * 1024 - dtlb_extra_ops;
+ /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
+ /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
+ /// KW_CPU_SIZE stays. The nursery shrinks by as much.
+@@ -154,7 +154,7 @@ const dtlb_extra_ops = blk: {
+ /// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
+ /// the compiled set of one run of a Bun-based program, and a smaller
+ /// nursery made npm slower (a64/performance.md, Tenured ring).
+-pub const ten_default = 128 * 1024;
++pub const ten_default = 256 * 1024;
+ /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
+ /// ring position is that number modulo the ring's size, `opIndex`), so a
+ /// number names one copy and a module's member check (jitcore.zig,
+@@ -1250,11 +1250,14 @@ pub fn clearReservation(cpu: *Cpu) void {
+ }
+ 
+ /// kw_host_reset: the memory now belongs to a new module instance, whose
+-/// table holds the stubs again. Forget compiled code without freeing it,
+-/// ask the new host for its JIT, then drop every decoded block.
++/// table holds the stubs again. Forget compiled code without freeing it and
++/// ask the new host for its JIT. The blocks keep their heat, and lookupSlow
++/// checks each against memory before it runs.
+ pub fn hostReset(cpu: *Cpu) void {
+-    if (jc.enabled) jc.forgetHost(cpu);
+-    cpu.resetCache();
++    if (!jc.enabled) return cpu.resetCache();
++    jc.forgetHost(cpu);
++    cpu.flushAll();
++    // The decoded ops stay too: they name nothing of the host.
+ }
+ 
+ /// -Dkwemu-stats with the JIT only (not part of the ABI): the struct kw_cpu

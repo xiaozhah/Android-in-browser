@@ -1,0 +1,111 @@
+# Builds the Android kernel of wasmdroid (Linux compiled to WebAssembly, with the arm64 translator) from pinned
+# sources, with our patches: see kernel/README.md.
+name: Kernel
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/kernel.yml", "kernel/**"]
+permissions:
+  contents: read
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  UNKERNEL: Aditya1404Sal/unkernel
+  UNKERNEL_COMMIT: 43b79257258bb6a9d7a300b2de1ea0652dc0b142
+defaults:
+  run:
+    shell: bash
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UNKERNEL }}
+          ref: ${{ env.UNKERNEL_COMMIT }}
+          persist-credentials: false
+      - &toolchain
+        name: Restore the patched wasm-ld
+        id: toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            vendor/build/lld22/bin/lld
+            vendor/toolchain/bin
+          key: toolchain-${{ hashFiles('kernel/patches/llvm/**') }}-1
+      - &clang
+        name: Install clang 22 and host tools
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Build the patched wasm-ld
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: kernel/build.sh toolchain
+
+  kernel:
+    needs: toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - *checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+      - *toolchain
+      - *clang
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Add our kernel patches
+        run: |
+          cp ours/kernel/*.patch kernel/patches/linux/
+          for p in ours/kernel/*.patch; do basename "$p" >> kernel/patches/linux/series; done
+          for p in ours/kernel/kwemu/*.patch; do patch -p1 < "$p"; done
+      # Binaryen 133 deletes the SMP kernel's memory fences: https://github.com/pithings/unkernel/pull/411.
+      - name: Take the Binaryen that keeps memory fences
+        run: |
+          sed -i -e 's/^BINARYEN_VERSION=133$/BINARYEN_VERSION=134.a/' \
+            -e 's/^BINARYEN_SHA256_x86_64=.*/BINARYEN_SHA256_x86_64=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd/' kernel/build.sh
+          grep -q '^BINARYEN_VERSION=134.a$' kernel/build.sh
+      - name: Build the translator
+        run: |
+          zig build -Dkwemu-jit=true -Dcpu=baseline
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+      # Alpine deletes a package's old revisions. First, because it is what can fail and the kernels take half an hour.
+      - name: Build the base initramfs
+        run: |
+          sed -i -e 's/busybox-static-1.37.0-r31.apk/busybox-static-1.37.0-r35.apk/' \
+            -e 's/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8/' guest/base/pins.sh
+          KW_BUILD=vendor/build-android KW_RELEASE=1 guest/build.sh base
+      - name: Build the kernels and the bundle
+        env:
+          KW_BUILD: vendor/build-android
+          KW_EXTRA_CONFIG: android.config swap.config
+          KWEMU: ${{ github.workspace }}/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/vendor/build/kwemu-smp/lib/libkwemu.a
+          KW_RELEASE: "1"
+        run: |
+          for s in kernel smp datadisk; do echo "::group::$s"; kernel/build.sh $s; echo "::endgroup::"; done
+          KW_SMP=1 kernel/build.sh base
+          grep -E 'CONFIG_(SWAP|LRU_GEN)' vendor/build-android/kernel-smp/.config
+          ls -l vendor/build-android/bundle
+          sha256sum vendor/build-android/bundle/unkernel.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: vendor/build-android/bundle/unkernel.wasm
+          retention-days: 14

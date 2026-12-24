@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Android</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<!-- Not black-translucent: the page then cannot draw on the last 62 points of the screen (WebKit bug 313800). Not black: the bar then ignores the page's colour. -->
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#e6f5ec" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#081513" media="(prefers-color-scheme: dark)">
+<meta name="robots" content="noindex">
+<meta name="phone" content="v1">
+<link rel="manifest" href="/app.webmanifest">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" href="/icon.png">
+<!-- modules -->
+<style>
+:root { --back: #e6f5ec; --ink: #10302b; --soft: #4a6a63; --face: #fff; --side: #a9cfc4; --drop: #0b4a4433; }
+@media (prefers-color-scheme: dark) { :root { --back: #081513; --ink: #e8f5ef; --soft: #93aea7; --face: #dff5ea; --side: #4f8f84; --drop: #0008; } }
+html { font: 17px/1.4 system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
+/* The iPhone's own text size. */
+@supports (-webkit-touch-callout: none) { html { font: -apple-system-body; } }
+html, body { margin: 0; height: 100%; background: var(--back); color: var(--ink); overflow: hidden; overscroll-behavior: none; position: fixed; inset: 0; }
+body { display: grid; place-items: center; }
+canvas { display: block; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* On the Home Screen, iOS gives its status bar the colour of what is fixed at the page's upper edge. */
+#edge { display: none; position: fixed; inset: 0 0 auto; height: 3px; pointer-events: none; }
+@media (display-mode: standalone) { #edge { display: block; } }
+[hidden] { display: none !important; }
+#splash { position: fixed; inset: 0; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1em; background: var(--back); text-align: center; font-size: min(1rem, 30px); line-height: 1.4; -webkit-user-select: none; user-select: none;
+	padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); }
+#mark { --part: 0; position: relative; flex: none; box-sizing: border-box; width: 104px; height: 200px; margin-bottom: 12px; border: 8px solid var(--face); border-radius: 30px; background: linear-gradient(#0b5f63, #06384a); box-shadow: 0 9px 0 var(--side), 0 26px 40px var(--drop); }
+#mark i { position: absolute; inset: 0; border-radius: 22px; background: linear-gradient(#25c98a, #0f9a80); transform: scale(calc(.6 + .4 * var(--part))); transition: transform .4s ease-out; }
+#mark i + i { background: linear-gradient(#f4ffe0, #a8f59c); transform: scale(calc(.25 + .75 * var(--part))); }
+#mark.busy i + i { animation: breathe 1.6s ease-in-out infinite alternate; }
+@keyframes breathe { to { opacity: .55; } }
+#note { font-variant-numeric: tabular-nums; min-height: 1.4em; }
+#error { max-width: 22em; text-wrap: balance; }
+#detail { max-width: 26em; font-size: .75em; color: var(--soft); overflow-wrap: anywhere; }
+#hint { position: absolute; inset: auto 24px max(24px, env(safe-area-inset-bottom)); font-size: .8em; color: var(--soft); text-wrap: balance; }
+#hint svg { height: 1.1em; margin: 0 .2em; vertical-align: -.15em; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+button { font: inherit; font-weight: 600; min-height: 48px; padding: .5em 1.4em; border: 0; border-radius: 999px; background: #0b6b5f; color: #fff; touch-action: manipulation; }
+button:active { opacity: .7; }
+#new { background: none; color: inherit; font-weight: 400; text-decoration: underline; text-underline-offset: .25em; }
+#splash.failed :is(#note, #hint) { display: none; }
+#splash.failed i { display: none; }
+#splash.open { opacity: 0; pointer-events: none; transition: opacity .35s ease-out; }
+#splash.open #mark { transform: scale(1.5); transition: transform .35s ease-in; }
+@media (max-height: 560px) { #mark { width: 62px; height: 118px; border-width: 5px; border-radius: 18px; } #mark i { border-radius: 13px; } }
+@media (prefers-reduced-motion: reduce) { #mark i, #splash.open #mark { transition: none; } #mark.busy i + i { animation: none; } #splash.open #mark { transform: none; } }
+</style>
+</head>
+<body>
+<canvas width="1" height="1"></canvas>
+<div id="edge"></div>
+<div id="splash"><div id="mark" role="progressbar" aria-label="Android"><i></i><i></i></div><div id="note"></div><div id="error" role="alert"></div><div id="detail"></div><button id="retry" hidden></button><button id="new" hidden></button><div id="hint" hidden></div></div>
+<script type="module" src="/player/src/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+# Tries the camera from end to end where nothing has to be downloaded by hand: this branch's kernel, the published
+# system image, the camera files of LineageOS and a browser with a made-up camera (player/test/camera.mjs).
+name: Camera test
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/camera-test.yml", "player/test/*.mjs"]
+permissions:
+  contents: read
+  actions: read
+env:
+  UNKERNEL: Aditya1404Sal/unkernel
+  UNKERNEL_COMMIT: 43b79257258bb6a9d7a300b2de1ea0652dc0b142
+  WASMDROID: https://github.com/Aditya1404Sal/wasmdroid/releases/download/v0.0.1
+  GH_TOKEN: ${{ github.token }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UNKERNEL }}
+          ref: ${{ env.UNKERNEL_COMMIT }}
+          path: unkernel
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Get the parts
+        run: |
+          take() { gh run download "$(gh run list --branch "$GITHUB_REF_NAME" --workflow "$1" --status success -L 1 --json databaseId -q '.[0].databaseId')" -n "$2" -D "$3"; }
+          take kernel.yml kernel parts & take camera-files.yml camera-files parts &
+          curl -fsSL -o android.erofs "$WASMDROID/android-25b3694716302df8.erofs" & curl -fsSL -o page.zip "$WASMDROID/wasmdroid-page.zip" & wait
+          echo "25b3694716302df89192b2b07dece3faf82a100e4ef8aae6566af6a4d2309847  android.erofs" | sha256sum -c
+          echo "6daa8e78ab22555c44db313e0c12d55e1583e4ff0b9abcc0e6a0c3dc9d743460  page.zip" | sha256sum -c
+          mkdir page && unzip -q page.zip -d page; ls -l parts
+          for p in player/patches/*.patch; do git -C unkernel apply "../$p"; done
+          node player/build.mjs --unkernel unkernel --kernel parts/unkernel.wasm --virgl "$(dirname "$(find page -name virgl.mjs | head -1)")" --out site
+          cp parts/camera.tar.gz site/
+      - name: Boot, add the files, boot again, open the camera
+        run: |
+          mkdir phones; node player/serve.mjs --site site --image android.erofs --map player/test/image-map.json --phones phones &
+          cd player/test; npm i --no-save playwright-core@1.57 >/dev/null; npx playwright-core install --with-deps chromium >/dev/null
+          node camera.mjs http://localhost:8742 "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: camera-test
+          path: ${{ runner.temp }}/out
+          retention-days: 14
